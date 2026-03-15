@@ -240,7 +240,7 @@ class BPETokenizer:
             data = json.load(f)
         self.vocab = data["vocab"]
         self.merges = [tuple(m) for m in data["merges"]]
-        self.vocab_size = data["vocab_size"]
+        self.vocab_size = data.get("vocab_size", len(data["vocab"]))
         self.inverse_vocab = {v: k for k, v in self.vocab.items()}
         print(f"Loaded tokenizer with vocab size {len(self.vocab)}")
 

@@ -40,7 +40,7 @@ import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from model.attention import CausalSelfAttention
+from .attention import CausalSelfAttention
 
 
 @dataclass
