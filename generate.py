@@ -160,7 +160,7 @@ print(f"Model loaded: {sum(p.numel() for p in model.parameters()):,} parameters"
 def generate(prompt, max_tokens=60):
     input_ids = [2] + tokenizer.encode(prompt)
     input_tensor = torch.tensor([input_ids])
-    output = model.generate(input_tensor, max_new_tokens=max_tokens, temperature=0.5, top_k=20)
+    output = model.generate(input_tensor, max_new_tokens=max_tokens, temperature=0.3, top_k=10)
     return tokenizer.decode(output[0].tolist())
 
 

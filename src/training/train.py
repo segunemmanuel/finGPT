@@ -22,6 +22,7 @@ from dataclasses import dataclass, asdict
 from typing import Optional, Dict, Any
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
@@ -82,7 +83,7 @@ class Trainer:
         train_config: TrainingConfig,
         data_config: FinanceDataConfig,
     ):
-        self.model = model
+        self.model     = model
         self.tokenizer = tokenizer
         self.train_config = train_config
         self.data_config = data_config
@@ -99,9 +100,10 @@ class Trainer:
         # Setup optimizer
         self.optimizer = self._create_optimizer()
         
-        # Setup dataloader
+        # Setup dataloaders
         self.train_loader = create_dataloader(tokenizer, data_config, split="train")
-        
+        self.val_loader   = create_dataloader(tokenizer, data_config, split="val")
+
         # Setup scheduler
         total_steps = len(self.train_loader) * train_config.num_epochs
         if train_config.max_steps:
@@ -152,8 +154,9 @@ class Trainer:
         targets = targets.to(self.device)
         
         # Forward pass
-        logits, loss = self.model(input_ids, targets)
-        
+        logits = self.model(input_ids)
+        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+
         # Scale loss for gradient accumulation
         loss = loss / self.train_config.gradient_accumulation_steps
         
@@ -200,6 +203,12 @@ class Trainer:
                 total_loss += accumulated_loss
                 num_batches += 1
                 
+                # Periodic sample generation
+                if self.global_step % self.train_config.eval_every_n_steps == 0:
+                    sample = generate_sample(self.model, self.tokenizer, "The company reported")
+                    print(f"\n  [Sample @ step {self.global_step}] {sample}\n")
+                    self.model.train()
+
                 # Logging
                 if self.global_step % self.train_config.log_every_n_steps == 0:
                     avg_loss = accumulated_loss
@@ -244,6 +253,28 @@ class Trainer:
             "time": epoch_time,
         }
     
+    def eval_epoch(self) -> Dict[str, float]:
+        """Evaluate on validation set."""
+        self.model.eval()
+        total_loss = 0.0
+        num_batches = 0
+
+        with torch.no_grad():
+            for batch in self.val_loader:
+                input_ids, targets = batch
+                input_ids = input_ids.to(self.device)
+                targets   = targets.to(self.device)
+                logits = self.model(input_ids)
+                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+                total_loss += loss.item()
+                num_batches += 1
+
+        avg_loss = total_loss / max(num_batches, 1)
+        return {
+            "val_loss": avg_loss,
+            "val_perplexity": math.exp(min(avg_loss, 20)),
+        }
+
     def train(self):
         """Full training loop."""
         print("\n" + "=" * 60)
@@ -266,17 +297,18 @@ class Trainer:
             print(f"{'='*60}")
             
             epoch_stats = self.train_epoch(epoch)
-            
+            val_stats   = self.eval_epoch()
+
             print(f"\nEpoch {epoch + 1} complete:")
-            print(f"  Average loss: {epoch_stats['loss']:.4f}")
-            print(f"  Perplexity: {epoch_stats['perplexity']:.2f}")
+            print(f"  Train loss:  {epoch_stats['loss']:.4f}  PPL: {epoch_stats['perplexity']:.2f}")
+            print(f"  Val   loss:  {val_stats['val_loss']:.4f}  PPL: {val_stats['val_perplexity']:.2f}")
             print(f"  Time: {epoch_stats['time']:.1f}s")
-            
-            # Save best model
-            if epoch_stats['loss'] < self.best_loss:
-                self.best_loss = epoch_stats['loss']
+
+            # Save best model (based on val loss)
+            if val_stats['val_loss'] < self.best_loss:
+                self.best_loss = val_stats['val_loss']
                 self.save_checkpoint("best")
-                print(f"  ✓ New best model saved!")
+                print(f"  New best model saved (val loss {self.best_loss:.4f})")
             
             # Max steps check
             if self.train_config.max_steps and self.global_step >= self.train_config.max_steps:
@@ -300,12 +332,12 @@ class Trainer:
         path = Path(self.train_config.checkpoint_dir) / f"{name}.pt"
         
         checkpoint = {
-            "model_state_dict": self.model.state_dict(),
-            "optimizer_state_dict": self.optimizer.state_dict(),
-            "scheduler_state_dict": self.scheduler.state_dict(),
+            "model": self.model.state_dict(),
+            "config": self.model.config,
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": self.scheduler.state_dict(),
             "global_step": self.global_step,
             "best_loss": self.best_loss,
-            "model_config": asdict(self.model.config),
             "train_config": asdict(self.train_config),
         }
         
@@ -314,11 +346,11 @@ class Trainer:
     
     def load_checkpoint(self, path: str):
         """Load model checkpoint."""
-        checkpoint = torch.load(path, map_location=self.device)
-        
-        self.model.load_state_dict(checkpoint["model_state_dict"])
-        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        self.scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+
+        self.model.load_state_dict(checkpoint["model"])
+        self.optimizer.load_state_dict(checkpoint["optimizer"])
+        self.scheduler.load_state_dict(checkpoint["scheduler"])
         self.global_step = checkpoint["global_step"]
         self.best_loss = checkpoint["best_loss"]
         
@@ -422,7 +454,13 @@ def main():
     
     # Create trainer
     trainer = Trainer(model, tokenizer, train_config, data_config)
-    
+
+    # Resume from checkpoint if one exists
+    resume_path = Path(train_config.checkpoint_dir) / "best.pt"
+    if resume_path.exists():
+        print(f"\nResuming from {resume_path}")
+        trainer.load_checkpoint(str(resume_path))
+
     # Train!
     trainer.train()
     
