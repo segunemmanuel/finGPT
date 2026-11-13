@@ -1,313 +1,162 @@
 """
-FinanceGPT - Complete Transformer Model
-
-Architecture (GPT-style decoder-only transformer):
+FinanceGPT - decoder-only (GPT-style) transformer.
 
     Input IDs
         │
-        ▼
-    ┌─────────────────┐
-    │ Token Embedding │ ──► Convert token IDs to vectors
-    │ + Pos Embedding │ ──► Add position information
-    └────────┬────────┘
-             │
-             ▼
-    ┌─────────────────┐
-    │                 │
-    │  Transformer    │ ──► 6 layers of:
-    │  Blocks (x6)    │     - Multi-head attention
-    │                 │     - Feed-forward network
-    └────────┬────────┘     - Layer norm + residual
-             │
-             ▼
-    ┌─────────────────┐
-    │   Layer Norm    │
-    └────────┬────────┘
-             │
-             ▼
-    ┌─────────────────┐
-    │   LM Head       │ ──► Project back to vocabulary
-    └────────┬────────┘
-             │
-             ▼
-      Logits (vocab_size)
+    Token embedding + learned position embedding
+        │
+    N x TransformerBlock  (pre-LayerNorm: LN -> attention -> +residual,
+        │                                 LN -> FFN       -> +residual)
+    Final LayerNorm
+        │
+    LM head  -> logits over the vocabulary
+
+Parameter names (`token_emb`, `pos_emb`, `blocks.N.attn.qkv`, `ln_f`, ...)
+match the checkpoints trained in Colab, so those load directly. Older
+checkpoints from the previous `src/` layout (`token_embedding`, separate
+`q_proj`/`k_proj`/`v_proj`, ...) are converted by `load_checkpoint`.
 """
+
+import pickle
+import types
+from dataclasses import dataclass, asdict, fields
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import math
-from dataclasses import dataclass
-from typing import Optional, Tuple
 
 from .attention import CausalSelfAttention
 
 
 @dataclass
 class FinanceGPTConfig:
-    """
-    Model configuration - all hyperparameters in one place.
-    
-    This ~12M parameter model is designed to:
-    - Train on CPU in reasonable time
-    - Learn meaningful representations of financial text
-    - Serve as an educational implementation
-    """
-    # Vocabulary
-    vocab_size: int = 8000          # BPE vocabulary size
-    
-    # Model dimensions
-    embed_dim: int = 256            # Embedding dimension
-    num_heads: int = 8              # Attention heads (embed_dim / num_heads = 32)
-    num_layers: int = 6             # Transformer blocks
-    
-    # Sequence length
-    max_seq_len: int = 512          # Maximum context window
-    
-    # Feed-forward network
-    ffn_dim: int = 1024             # FFN hidden dimension (4x embed_dim)
-    
-    # Regularization
-    dropout: float = 0.1            # Dropout probability
-    
-    # Training
-    learning_rate: float = 3e-4     # Adam learning rate
-    weight_decay: float = 0.01      # L2 regularization
-    
-    def __post_init__(self):
-        """Calculate and print model size."""
-        # Rough parameter count
-        embed_params = self.vocab_size * self.embed_dim  # Token embeddings
-        pos_params = self.max_seq_len * self.embed_dim   # Position embeddings
-        
-        # Per transformer block
-        attn_params = 4 * self.embed_dim * self.embed_dim  # Q, K, V, Out projections
-        ffn_params = 2 * self.embed_dim * self.ffn_dim      # Up and down projections
-        layer_params = attn_params + ffn_params
-        
-        total_params = embed_params + pos_params + (layer_params * self.num_layers)
-        
-        print(f"FinanceGPT Config:")
-        print(f"  Vocab size:    {self.vocab_size:,}")
-        print(f"  Embed dim:     {self.embed_dim}")
-        print(f"  Layers:        {self.num_layers}")
-        print(f"  Attention heads: {self.num_heads}")
-        print(f"  Context window: {self.max_seq_len}")
-        print(f"  Est. parameters: {total_params:,} (~{total_params/1e6:.1f}M)")
+    """Model hyperparameters. Defaults match the published checkpoint (~17M params)."""
+    vocab_size: int = 8000
+    embed_dim: int = 384
+    num_heads: int = 6
+    num_layers: int = 6
+    max_seq_len: int = 512
+    ffn_dim: int = 1536
+    dropout: float = 0.1
+    use_sdpa: bool = True     # fused attention kernel (identical math, faster)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "FinanceGPTConfig":
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in names})
 
 
 class FeedForward(nn.Module):
-    """
-    Position-wise Feed-Forward Network
-    
-    Applied to each position independently:
-    FFN(x) = GELU(xW₁ + b₁)W₂ + b₂
-    
-    This is where most of the "knowledge" is stored in transformers.
-    The attention mechanism routes information; FFN processes it.
-    """
-    
+    """Position-wise FFN: GELU(x W1 + b1) W2 + b2."""
+
     def __init__(self, embed_dim: int, ffn_dim: int, dropout: float = 0.1):
         super().__init__()
-        
+        # Index layout (0 = up, 2 = down) matches existing checkpoints
         self.net = nn.Sequential(
             nn.Linear(embed_dim, ffn_dim),
-            nn.GELU(),  # Smoother than ReLU, used in GPT-2/3
+            nn.GELU(),
             nn.Linear(ffn_dim, embed_dim),
             nn.Dropout(dropout),
         )
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
 
 class TransformerBlock(nn.Module):
-    """
-    Single Transformer Block (Pre-LayerNorm variant)
-    
-    Structure:
-        x ─────────────────────────┐
-        │                          │ (Residual connection)
-        ▼                          │
-    ┌─────────┐                    │
-    │LayerNorm│                    │
-    └────┬────┘                    │
-         │                         │
-         ▼                         │
-    ┌─────────┐                    │
-    │Attention│                    │
-    └────┬────┘                    │
-         │                         │
-         ▼                         │
-        (+) ◄──────────────────────┘
-         │
-         ├─────────────────────────┐
-         │                         │ (Residual connection)
-         ▼                         │
-    ┌─────────┐                    │
-    │LayerNorm│                    │
-    └────┬────┘                    │
-         │                         │
-         ▼                         │
-    ┌─────────┐                    │
-    │   FFN   │                    │
-    └────┬────┘                    │
-         │                         │
-         ▼                         │
-        (+) ◄──────────────────────┘
-         │
-         ▼
-       Output
-    
-    Key insights:
-    - Residual connections allow gradients to flow easily
-    - LayerNorm stabilizes training
-    - Pre-norm (norm before attention) is more stable than post-norm
-    """
-    
+    """Pre-LayerNorm transformer block with residual connections."""
+
     def __init__(self, config: FinanceGPTConfig):
         super().__init__()
-        
         self.ln1 = nn.LayerNorm(config.embed_dim)
-        self.attention = CausalSelfAttention(
+        self.attn = CausalSelfAttention(
             embed_dim=config.embed_dim,
             num_heads=config.num_heads,
             dropout=config.dropout,
-            max_seq_len=config.max_seq_len
+            max_seq_len=config.max_seq_len,
+            use_sdpa=config.use_sdpa,
         )
-        
         self.ln2 = nn.LayerNorm(config.embed_dim)
-        self.ffn = FeedForward(
-            embed_dim=config.embed_dim,
-            ffn_dim=config.ffn_dim,
-            dropout=config.dropout
-        )
-    
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Attention with residual
-        x = x + self.attention(self.ln1(x))
-        # FFN with residual
+        self.ffn = FeedForward(config.embed_dim, config.ffn_dim, config.dropout).net
+
+    def forward(self, x: torch.Tensor, store_attention: bool = False) -> torch.Tensor:
+        x = x + self.attn(self.ln1(x), store_attention=store_attention)
         x = x + self.ffn(self.ln2(x))
         return x
 
 
 class FinanceGPT(nn.Module):
-    """
-    FinanceGPT - A small GPT for financial text.
-    
-    This is a decoder-only transformer (like GPT, not BERT).
-    It predicts the next token given previous tokens.
-    
-    Training objective:
-        Given: "Apple reported quarterly revenue of"
-        Predict: "$89.5 billion"
-        
-    For finance tasks:
-    - Sentiment: Add special prompt structure
-    - Q&A: Use <SEP> token between question and answer
-    - Summarization: Prompt engineering
-    """
-    
+    """A small GPT for financial text."""
+
     def __init__(self, config: FinanceGPTConfig):
         super().__init__()
-        
         self.config = config
-        
-        # Token embeddings - learn a vector for each vocabulary token
-        self.token_embedding = nn.Embedding(config.vocab_size, config.embed_dim)
-        
-        # Position embeddings - learn a vector for each position
-        # (Could use sinusoidal, but learned works well for shorter sequences)
-        self.position_embedding = nn.Embedding(config.max_seq_len, config.embed_dim)
-        
-        # Dropout on embeddings
+
+        self.token_emb = nn.Embedding(config.vocab_size, config.embed_dim)
+        self.pos_emb = nn.Embedding(config.max_seq_len, config.embed_dim)
         self.dropout = nn.Dropout(config.dropout)
-        
-        # Stack of transformer blocks
-        self.blocks = nn.ModuleList([
-            TransformerBlock(config) for _ in range(config.num_layers)
-        ])
-        
-        # Final layer norm
-        self.ln_final = nn.LayerNorm(config.embed_dim)
-        
-        # Language model head - project back to vocabulary
-        # Note: Could tie weights with token_embedding for fewer params
+        self.blocks = nn.ModuleList([TransformerBlock(config) for _ in range(config.num_layers)])
+        self.ln_f = nn.LayerNorm(config.embed_dim)
         self.lm_head = nn.Linear(config.embed_dim, config.vocab_size, bias=False)
-        
-        # Initialize weights
+
         self.apply(self._init_weights)
-        
-        # Count parameters
-        n_params = sum(p.numel() for p in self.parameters())
-        print(f"FinanceGPT initialized with {n_params:,} parameters ({n_params/1e6:.2f}M)")
-    
-    def _init_weights(self, module):
-        """Initialize weights using GPT-2 scheme."""
+        # GPT-2: scale residual output projections by 1/sqrt(2 * num_layers)
+        for name, p in self.named_parameters():
+            if name.endswith("attn.out_proj.weight") or name.endswith("ffn.2.weight"):
+                nn.init.normal_(p, mean=0.0, std=0.02 / (2 * config.num_layers) ** 0.5)
+
+    @staticmethod
+    def _init_weights(module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
             if module.bias is not None:
-                torch.nn.init.zeros_(module.bias)
+                nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
         elif isinstance(module, nn.LayerNorm):
-            torch.nn.init.zeros_(module.bias)
-            torch.nn.init.ones_(module.weight)
-    
+            nn.init.ones_(module.weight)
+            nn.init.zeros_(module.bias)
+
+    def num_parameters(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
     def forward(
-        self, 
+        self,
         input_ids: torch.Tensor,
-        targets: Optional[torch.Tensor] = None
+        targets: Optional[torch.Tensor] = None,
+        store_attention: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
-        Forward pass.
-        
         Args:
-            input_ids: Token IDs, shape (batch_size, seq_len)
-            targets: Target token IDs for loss computation
-            
+            input_ids: (B, T) token ids.
+            targets:   (B, T) next-token ids, already aligned so that
+                       targets[:, t] is the token that follows input_ids[:, t].
+                       Positions set to -100 are ignored.
         Returns:
-            logits: Predictions, shape (batch_size, seq_len, vocab_size)
-            loss: Cross-entropy loss if targets provided
+            (logits, loss) - loss is None when targets is None.
         """
-        batch_size, seq_len = input_ids.shape
-        
-        assert seq_len <= self.config.max_seq_len, \
-            f"Sequence length {seq_len} exceeds maximum {self.config.max_seq_len}"
-        
-        # Get position indices
-        positions = torch.arange(0, seq_len, device=input_ids.device).unsqueeze(0)
-        
-        # Embed tokens and positions
-        token_emb = self.token_embedding(input_ids)      # (batch, seq, embed)
-        pos_emb = self.position_embedding(positions)      # (1, seq, embed)
-        
-        # Combine and apply dropout
-        x = self.dropout(token_emb + pos_emb)
-        
-        # Pass through transformer blocks
+        B, T = input_ids.shape
+        if T > self.config.max_seq_len:
+            raise ValueError(f"Sequence length {T} exceeds maximum {self.config.max_seq_len}")
+
+        pos = torch.arange(T, device=input_ids.device)
+        x = self.dropout(self.token_emb(input_ids) + self.pos_emb(pos))
         for block in self.blocks:
-            x = block(x)
-        
-        # Final layer norm
-        x = self.ln_final(x)
-        
-        # Project to vocabulary
-        logits = self.lm_head(x)  # (batch, seq, vocab_size)
-        
-        # Compute loss if targets provided
+            x = block(x, store_attention=store_attention)
+        logits = self.lm_head(self.ln_f(x))
+
         loss = None
         if targets is not None:
-            # Flatten for cross-entropy
-            # Shift: predict next token (logits[:-1] predicts targets[1:])
             loss = F.cross_entropy(
-                logits[:, :-1, :].contiguous().view(-1, self.config.vocab_size),
-                targets[:, 1:].contiguous().view(-1),
-                ignore_index=0  # Ignore padding
+                logits.view(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-100
             )
-        
         return logits, loss
-    
+
     @torch.no_grad()
     def generate(
         self,
@@ -315,100 +164,181 @@ class FinanceGPT(nn.Module):
         max_new_tokens: int = 50,
         temperature: float = 0.8,
         top_k: int = 40,
-        top_p: float = 0.9,
+        top_p: float = 1.0,
+        eos_id: Optional[int] = 3,
+        repetition_penalty: float = 1.0,
     ) -> torch.Tensor:
         """
-        Generate text autoregressively.
-        
-        Args:
-            input_ids: Starting tokens (prompt)
-            max_new_tokens: How many tokens to generate
-            temperature: Higher = more random (0.0 = greedy)
-            top_k: Only sample from top k tokens
-            top_p: Nucleus sampling threshold
-            
-        Returns:
-            Generated token IDs
+        Autoregressive sampling.
+
+        temperature <= 0 means greedy decoding. top_k <= 0 and top_p >= 1
+        disable those filters. repetition_penalty > 1 discourages repeating
+        tokens already in the context (CTRL-style).
         """
+        was_training = self.training
         self.eval()
-        
+        finished = torch.zeros(input_ids.size(0), dtype=torch.bool, device=input_ids.device)
+
         for _ in range(max_new_tokens):
-            # Crop to max sequence length
-            input_cropped = input_ids[:, -self.config.max_seq_len:]
-            
-            # Forward pass
-            logits, _ = self(input_cropped)
-            
-            # Get logits for last position
-            logits = logits[:, -1, :] / temperature
-            
-            # Top-k filtering
-            if top_k > 0:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = float('-inf')
-            
-            # Top-p (nucleus) filtering
-            if top_p < 1.0:
-                sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-                cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
-                
-                # Remove tokens with cumulative prob above threshold
-                sorted_indices_to_remove = cumulative_probs > top_p
-                sorted_indices_to_remove[:, 1:] = sorted_indices_to_remove[:, :-1].clone()
-                sorted_indices_to_remove[:, 0] = 0
-                
-                indices_to_remove = sorted_indices_to_remove.scatter(
-                    1, sorted_indices, sorted_indices_to_remove
-                )
-                logits[indices_to_remove] = float('-inf')
-            
-            # Sample
-            probs = F.softmax(logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
-            
-            # Append
+            context = input_ids[:, -self.config.max_seq_len:]
+            logits, _ = self(context)
+            logits = logits[:, -1, :].float()
+
+            if repetition_penalty != 1.0:
+                prev = torch.gather(logits, 1, context)
+                prev = torch.where(prev > 0, prev / repetition_penalty, prev * repetition_penalty)
+                logits.scatter_(1, context, prev)
+
+            if temperature <= 0:
+                next_token = logits.argmax(dim=-1, keepdim=True)
+            else:
+                logits = logits / temperature
+                if top_k > 0:
+                    kth = torch.topk(logits, min(top_k, logits.size(-1))).values[:, [-1]]
+                    logits = logits.masked_fill(logits < kth, float("-inf"))
+                if top_p < 1.0:
+                    sorted_logits, sorted_idx = torch.sort(logits, descending=True)
+                    cum = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                    remove = cum > top_p
+                    remove[:, 1:] = remove[:, :-1].clone()
+                    remove[:, 0] = False
+                    logits = logits.masked_fill(remove.scatter(1, sorted_idx, remove), float("-inf"))
+                next_token = torch.multinomial(F.softmax(logits, dim=-1), num_samples=1)
+
+            if eos_id is not None:
+                # Sequences that already finished keep emitting EOS
+                next_token = torch.where(finished.unsqueeze(1), torch.full_like(next_token, eos_id), next_token)
+                finished |= next_token.squeeze(1) == eos_id
+
             input_ids = torch.cat([input_ids, next_token], dim=1)
-            
-            # Stop at EOS (token id 3)
-            if next_token.item() == 3:
+            if eos_id is not None and bool(finished.all()):
                 break
-        
+
+        self.train(was_training)
         return input_ids
 
 
-# Test the model
+# ---------------------------------------------------------------------------
+# Checkpoint I/O
+# ---------------------------------------------------------------------------
+
+class _LenientUnpickler(pickle.Unpickler):
+    """
+    Older checkpoints pickled the config *object* (often defined in a Colab
+    notebook's __main__), so a plain torch.load fails unless that exact class
+    is importable. Map any such config class to a SimpleNamespace instead.
+    """
+
+    def find_class(self, module, name):
+        if name in ("FinanceGPTConfig", "Config") or module == "__main__":
+            try:
+                return super().find_class(module, name)
+            except (AttributeError, ModuleNotFoundError, ImportError):
+                return _ConfigStub
+        return super().find_class(module, name)
+
+
+class _ConfigStub(types.SimpleNamespace):
+    def __setstate__(self, state):
+        self.__dict__.update(state if isinstance(state, dict) else {})
+
+
+_lenient_pickle = types.ModuleType("_lenient_pickle")
+_lenient_pickle.Unpickler = _LenientUnpickler
+_lenient_pickle.load = pickle.load
+_lenient_pickle.loads = pickle.loads
+_lenient_pickle.__dict__["Pickler"] = pickle.Pickler
+
+
+def _config_to_dict(cfg: Any) -> Dict[str, Any]:
+    if cfg is None:
+        return {}
+    if isinstance(cfg, dict):
+        return dict(cfg)
+    return dict(vars(cfg))
+
+
+def convert_legacy_state_dict(sd: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Convert state dicts from the old src/ layout to the current names."""
+    if "token_embedding.weight" not in sd:
+        return sd
+    out: Dict[str, torch.Tensor] = {}
+    rename = {
+        "token_embedding.": "token_emb.",
+        "position_embedding.": "pos_emb.",
+        "ln_final.": "ln_f.",
+        ".attention.out_proj.": ".attn.out_proj.",
+        ".ffn.net.": ".ffn.",
+    }
+    for k, v in sd.items():
+        if any(s in k for s in (".q_proj.", ".k_proj.", ".v_proj.", "causal_mask")):
+            continue
+        nk = k
+        for a, b in rename.items():
+            nk = nk.replace(a, b)
+        out[nk] = v
+    layer = 0
+    while f"blocks.{layer}.attention.q_proj.weight" in sd:
+        p = f"blocks.{layer}.attention."
+        for kind in ("weight", "bias"):
+            out[f"blocks.{layer}.attn.qkv.{kind}"] = torch.cat(
+                [sd[p + f"{n}_proj.{kind}"] for n in ("q", "k", "v")], dim=0
+            )
+        layer += 1
+    return out
+
+
+def infer_config(sd: Dict[str, torch.Tensor], saved: Dict[str, Any]) -> FinanceGPTConfig:
+    """Build a config from saved values, falling back to tensor shapes."""
+    cfg = FinanceGPTConfig.from_dict(saved)
+    vocab, dim = sd["token_emb.weight"].shape
+    cfg.vocab_size, cfg.embed_dim = int(vocab), int(dim)
+    cfg.max_seq_len = int(sd["pos_emb.weight"].shape[0])
+    cfg.ffn_dim = int(sd["blocks.0.ffn.0.weight"].shape[0])
+    cfg.num_layers = len({k.split(".")[1] for k in sd if k.startswith("blocks.")})
+    if cfg.embed_dim % cfg.num_heads != 0:
+        raise ValueError(f"num_heads={cfg.num_heads} does not divide embed_dim={cfg.embed_dim}")
+    return cfg
+
+
+def load_checkpoint(
+    path: Union[str, Path], device: Union[str, torch.device] = "cpu"
+) -> Tuple[FinanceGPT, Dict[str, Any]]:
+    """
+    Load any FinanceGPT checkpoint (current, Colab-trained, or legacy src/).
+
+    Returns (model in eval mode, raw checkpoint dict).
+    """
+    try:
+        ckpt = torch.load(path, map_location=device, weights_only=True)
+    except Exception:
+        ckpt = torch.load(path, map_location=device, weights_only=False,
+                          pickle_module=_lenient_pickle)
+
+    sd = ckpt.get("model", ckpt)
+    sd = {k.removeprefix("_orig_mod."): v for k, v in sd.items()}  # torch.compile prefix
+    sd = convert_legacy_state_dict(sd)
+    sd = {k: v for k, v in sd.items() if not k.endswith(".attn.mask")}  # old saved mask buffer
+
+    config = infer_config(sd, _config_to_dict(ckpt.get("config")))
+    model = FinanceGPT(config)
+    model.load_state_dict(sd, strict=True)
+    model.to(device).eval()
+    return model, ckpt
+
+
+def save_checkpoint(path: Union[str, Path], model: FinanceGPT, **extra: Any) -> None:
+    """Save weights + config as plain data (loadable with weights_only=True)."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"model": model.state_dict(), "config": model.config.to_dict(), **extra}, path)
+
+
 if __name__ == "__main__":
-    print("=" * 60)
-    print("FINANCEGPT MODEL TEST")
-    print("=" * 60)
-    
-    # Create config and model
     config = FinanceGPTConfig()
     model = FinanceGPT(config)
-    
-    # Create dummy input
-    batch_size = 4
-    seq_len = 128
-    
-    input_ids = torch.randint(0, config.vocab_size, (batch_size, seq_len))
-    targets = torch.randint(0, config.vocab_size, (batch_size, seq_len))
-    
-    print(f"\nInput shape: {input_ids.shape}")
-    
-    # Forward pass
-    logits, loss = model(input_ids, targets)
-    
-    print(f"Output logits shape: {logits.shape}")
-    print(f"Loss: {loss.item():.4f}")
-    
-    # Test generation
-    print("\n" + "=" * 60)
-    print("GENERATION TEST")
-    print("=" * 60)
-    
-    prompt = torch.tensor([[2, 100, 200, 300]])  # <BOS> + some tokens
-    print(f"\nPrompt shape: {prompt.shape}")
-    
-    generated = model.generate(prompt, max_new_tokens=20, temperature=1.0)
-    print(f"Generated shape: {generated.shape}")
-    print(f"Generated tokens: {generated[0].tolist()}")
+    print(f"FinanceGPT: {model.num_parameters():,} parameters")
+    x = torch.randint(0, config.vocab_size, (2, 64))
+    logits, loss = model(x, targets=x)
+    print(f"logits {tuple(logits.shape)}, loss {loss.item():.3f} (≈ ln(vocab) = {torch.log(torch.tensor(8000.)):.3f})")
+    out = model.generate(torch.tensor([[2, 100, 200]]), max_new_tokens=10)
+    print(f"generated ids: {out[0].tolist()}")

@@ -1,8 +1,5 @@
-# FinanceGPT - Requirements
-# For CPU training on a small transformer
-
-torch>=2.0.0
+# FinanceGPT
+torch>=2.1.0
 numpy>=1.24.0
-tqdm>=4.65.0
 requests>=2.28.0
 flask>=3.0.0

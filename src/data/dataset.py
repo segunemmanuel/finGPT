@@ -14,6 +14,7 @@ re-downloading and re-tokenizing on every run.
 import os
 import re
 import json
+import hashlib
 import time
 import random
 import requests
@@ -41,8 +42,16 @@ class FinanceDataConfig:
     use_phrasebank: bool = True
     use_synthetic: bool = True
 
-    # Cache control
-    force_refresh: bool = False  # Set True to re-download and re-tokenize
+    num_synthetic: int = 500
+    gutenberg_max_books: int = 8
+
+    # Split / reproducibility
+    val_fraction: float = 0.1
+    seed: int = 1337
+
+    # Network / cache control
+    offline: bool = False        # Only use files already cached on disk
+    force_refresh: bool = False  # Set True to re-tokenize (downloads stay cached)
 
 
 # ---------------------------------------------------------------------------
@@ -157,11 +166,15 @@ class SECEdgarDownloader:
         "critical accounting",
     ]
 
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, offline: bool = False, user_agent: Optional[str] = None):
         self.data_dir = Path(data_dir) / "sec"
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.offline = offline
+        # SEC asks for a real contact in the User-Agent; set SEC_USER_AGENT,
+        # e.g. "Jane Doe jane@example.com".
+        ua = user_agent or os.environ.get("SEC_USER_AGENT") or "FinanceGPT research project admin@example.com"
         self.headers = {
-            "User-Agent": "FinanceGPT Educational Project student@university.edu",
+            "User-Agent": ua,
             "Accept-Encoding": "gzip, deflate",
         }
         self._section_re = re.compile(
@@ -169,6 +182,8 @@ class SECEdgarDownloader:
         )
 
     def _get(self, url: str, retries: int = 3) -> Optional[requests.Response]:
+        if self.offline:
+            return None
         for attempt in range(retries):
             try:
                 time.sleep(0.12)  # Stay under 10 req/sec
@@ -305,12 +320,15 @@ class GutenbergDownloader:
 
     TOPICS = ["economics", "finance", "commerce", "political economy"]
 
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, offline: bool = False):
         self.data_dir = Path(data_dir) / "gutenberg"
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.offline = offline
         self.headers = {"User-Agent": "FinanceGPT Educational Project"}
 
     def _get(self, url: str) -> Optional[requests.Response]:
+        if self.offline:
+            return None
         try:
             time.sleep(0.3)
             r = requests.get(url, headers=self.headers, timeout=30)
@@ -362,6 +380,8 @@ class GutenbergDownloader:
         """Return list of training chunks from downloaded books."""
         all_chunks: List[str] = []
         book_ids = self._find_book_ids(max_books)
+        if not book_ids:  # offline or API down: use whatever is cached
+            book_ids = sorted(int(p.stem) for p in self.data_dir.glob("*.txt") if p.stem.isdigit())[:max_books]
 
         for book_id in book_ids:
             print(f"  Gutenberg: book {book_id}...", end=" ", flush=True)
@@ -427,7 +447,8 @@ class FinancialPhraseBank:
 class SyntheticFinanceGenerator:
     """Generate synthetic financial text for training data augmentation."""
 
-    def __init__(self):
+    def __init__(self, seed: Optional[int] = None):
+        self.rng = random.Random(seed)
         self.companies  = ["Apple", "Microsoft", "Google", "Amazon", "Tesla",
                            "JPMorgan", "Goldman Sachs", "Walmart", "Johnson & Johnson"]
         self.metrics    = ["revenue", "earnings", "profit", "sales", "income",
@@ -439,18 +460,18 @@ class SyntheticFinanceGenerator:
                               "compared to last quarter", "from the prior year"]
 
     def generate_earnings_sentence(self) -> str:
-        co  = random.choice(self.companies)
-        m   = random.choice(self.metrics)
-        d   = random.choice(self.directions)
-        pct = random.choice(self.percentages)
-        per = random.choice(self.time_periods)
+        co  = self.rng.choice(self.companies)
+        m   = self.rng.choice(self.metrics)
+        d   = self.rng.choice(self.directions)
+        pct = self.rng.choice(self.percentages)
+        per = self.rng.choice(self.time_periods)
         templates = [
             f"{co} reported that {m} {d} {pct} {per}.",
             f"The company's {m} {d} by {pct} {per}.",
             f"{m.capitalize()} at {co} {d} {pct}.",
             f"For the quarter, {co}'s {m} {d} {pct} {per}.",
         ]
-        return random.choice(templates)
+        return self.rng.choice(templates)
 
     def generate_qa_pair(self) -> Tuple[str, str]:
         qa_pairs = [
@@ -467,12 +488,12 @@ class SyntheticFinanceGenerator:
             ("What does it mean when a stock is overvalued?",
              "A stock is overvalued when its current price exceeds its estimated intrinsic value based on fundamentals like earnings and growth."),
         ]
-        return random.choice(qa_pairs)
+        return self.rng.choice(qa_pairs)
 
     def generate_batch(self, size: int = 100) -> List[str]:
         examples = []
         for _ in range(size):
-            r = random.random()
+            r = self.rng.random()
             if r < 0.4:
                 examples.append(self.generate_earnings_sentence())
             elif r < 0.7:
@@ -485,28 +506,61 @@ class SyntheticFinanceGenerator:
 
 
 # ---------------------------------------------------------------------------
+# Corpus assembly
+# ---------------------------------------------------------------------------
+
+def collect_texts(config: FinanceDataConfig, verbose: bool = True) -> List[str]:
+    """Gather raw training documents from every enabled source."""
+    log = print if verbose else (lambda *a, **k: None)
+    texts: List[str] = []
+
+    if config.use_sec_filings:
+        log("\nCollecting SEC EDGAR filings...")
+        sec_texts = SECEdgarDownloader(config.raw_dir, offline=config.offline).get_all_filings()
+        texts.extend(sec_texts)
+        log(f"  Total SEC sections: {len(sec_texts)}")
+
+    if config.use_gutenberg:
+        log("\nCollecting Project Gutenberg books...")
+        gb_texts = GutenbergDownloader(config.raw_dir, offline=config.offline).get_all_texts(
+            max_books=config.gutenberg_max_books)
+        texts.extend(gb_texts)
+        log(f"  Total Gutenberg chunks: {len(gb_texts)}")
+
+    if config.use_phrasebank:
+        samples = FinancialPhraseBank(config.raw_dir).get_samples()
+        texts.extend(sentiment_text(s["text"], s["sentiment"]) for s in samples)
+        log(f"  PhraseBank samples: {len(samples)}")
+
+    if config.use_synthetic:
+        synthetic = SyntheticFinanceGenerator(seed=config.seed).generate_batch(config.num_synthetic)
+        texts.extend(synthetic)
+        log(f"  Synthetic samples: {len(synthetic)}")
+
+    return texts
+
+
+def sentiment_text(text: str, label: str) -> str:
+    """Single source of truth for the sentiment prompt format."""
+    return f"Sentiment: {text} -> {label}"
+
+
+# ---------------------------------------------------------------------------
 # PyTorch Dataset
 # ---------------------------------------------------------------------------
 
 class FinanceDataset(Dataset):
-    """PyTorch Dataset for financial text sequences."""
+    """
+    Fixed-length windows over one long token stream.
 
-    def __init__(
-        self,
-        tokens: torch.Tensor,
-        seq_length: int = 512,
-        start_frac: float = 0.0,
-        end_frac: float = 1.0,
-    ):
+    Each item is (x, y) with y shifted one position left of x, so y[t] is the
+    token that follows x[t].
+    """
+
+    def __init__(self, tokens: torch.Tensor, seq_length: int = 512):
         self.seq_length = seq_length
-
-        n_total = (len(tokens) - 1) // seq_length
-        start_idx = int(n_total * start_frac)
-        end_idx   = int(n_total * end_frac)
-
-        # Slice the token tensor to only the relevant range
-        self.tokens = tokens[start_idx * seq_length : end_idx * seq_length + 1]
-        self.n_sequences = (len(self.tokens) - 1) // seq_length
+        self.tokens = tokens
+        self.n_sequences = max((len(tokens) - 1) // seq_length, 0)
 
     def __len__(self) -> int:
         return self.n_sequences
@@ -517,119 +571,96 @@ class FinanceDataset(Dataset):
         return chunk[:-1], chunk[1:]
 
 
-# ---------------------------------------------------------------------------
-# DataLoader factory
-# ---------------------------------------------------------------------------
+def _tokenizer_fingerprint(tokenizer) -> str:
+    h = hashlib.sha1()
+    h.update(json.dumps(sorted(tokenizer.vocab.items())).encode())
+    h.update(json.dumps(list(getattr(tokenizer, "merges", []))).encode())
+    return h.hexdigest()[:10]
 
-def create_dataloader(
-    tokenizer,
-    config: FinanceDataConfig,
-    split: str = "train",
-) -> DataLoader:
+
+def build_token_stream(tokenizer, config: FinanceDataConfig) -> torch.Tensor:
     """
-    Build a DataLoader for the given split.
+    Tokenize the whole corpus into one 1-D tensor (documents separated by EOS).
 
-    First run: downloads + cleans + tokenizes all sources, caches token tensor.
-    Subsequent runs: loads from cache unless config.force_refresh is True.
+    Cached in processed_dir, keyed by a tokenizer fingerprint, so changing the
+    tokenizer can never silently reuse stale token ids.
     """
     processed_dir = Path(config.processed_dir)
     processed_dir.mkdir(parents=True, exist_ok=True)
-    cache_file = processed_dir / "all_tokens.pt"
+    cache_file = processed_dir / f"tokens_{_tokenizer_fingerprint(tokenizer)}.pt"
 
-    # ---- Load or build token tensor ----------------------------------------
     if cache_file.exists() and not config.force_refresh:
         print(f"Loading cached tokens from {cache_file}")
-        all_tokens = torch.load(cache_file)
-        print(f"  Total tokens: {len(all_tokens):,}")
-    else:
-        all_texts: List[str] = []
+        tokens = torch.load(cache_file, weights_only=True)
+        print(f"  Total tokens: {len(tokens):,}")
+        return tokens
 
-        if config.use_sec_filings:
-            print("\nCollecting SEC EDGAR filings...")
-            sec = SECEdgarDownloader(config.raw_dir)
-            sec_texts = sec.get_all_filings()
-            all_texts.extend(sec_texts)
-            print(f"  Total SEC sections: {len(sec_texts)}")
+    texts = collect_texts(config)
+    # Shuffle documents (deterministically) so the val split isn't one source
+    random.Random(config.seed).shuffle(texts)
 
-        if config.use_gutenberg:
-            print("\nCollecting Project Gutenberg books...")
-            gb = GutenbergDownloader(config.raw_dir)
-            gb_texts = gb.get_all_texts(max_books=8)
-            all_texts.extend(gb_texts)
-            print(f"  Total Gutenberg chunks: {len(gb_texts)}")
+    print(f"\nTokenizing {len(texts):,} texts...")
+    eos_id = tokenizer.vocab.get("<EOS>", 3)
+    ids: List[int] = []
+    for text in texts:
+        ids.extend(tokenizer.encode(text))
+        ids.append(eos_id)
 
-        if config.use_phrasebank:
-            pb = FinancialPhraseBank(config.raw_dir)
-            samples = pb.get_samples()
-            all_texts.extend(f"Sentiment: {s['text']} -> {s['sentiment']}" for s in samples)
-            print(f"\n  PhraseBank samples: {len(samples)}")
-
-        if config.use_synthetic:
-            gen = SyntheticFinanceGenerator()
-            synthetic = gen.generate_batch(500)
-            all_texts.extend(synthetic)
-            print(f"  Synthetic samples: {len(synthetic)}")
-
-        # Tokenize
-        print(f"\nTokenizing {len(all_texts)} texts...")
-        token_list: List[int] = []
-        eos_id = tokenizer.vocab.get("<EOS>", 3)
-        for text in all_texts:
-            token_list.extend(tokenizer.encode(text))
-            token_list.append(eos_id)
-
-        all_tokens = torch.tensor(token_list, dtype=torch.long)
-        print(f"  Total tokens: {len(all_tokens):,}")
-
-        torch.save(all_tokens, cache_file)
-        print(f"  Cached to {cache_file}")
-
-    # ---- Build dataset and dataloader --------------------------------------
-    if split == "train":
-        dataset = FinanceDataset(all_tokens, config.seq_length, start_frac=0.0, end_frac=0.9)
-    else:
-        dataset = FinanceDataset(all_tokens, config.seq_length, start_frac=0.9, end_frac=1.0)
-
-    print(f"\n{split} split: {len(dataset):,} sequences of length {config.seq_length}")
-
-    return DataLoader(
-        dataset,
-        batch_size=config.batch_size,
-        shuffle=(split == "train"),
-        num_workers=0,
-        pin_memory=False,
-    )
+    tokens = torch.tensor(ids, dtype=torch.long)
+    print(f"  Total tokens: {len(tokens):,}")
+    torch.save(tokens, cache_file)
+    print(f"  Cached to {cache_file}")
+    return tokens
 
 
-# ---------------------------------------------------------------------------
-# Standalone test
-# ---------------------------------------------------------------------------
+def create_dataloaders(tokenizer, config: FinanceDataConfig) -> Tuple[DataLoader, DataLoader]:
+    """Build (train, val) loaders from a single tokenization pass."""
+    tokens = build_token_stream(tokenizer, config)
+    n_val = int(len(tokens) * config.val_fraction)
+    # Make sure val has at least one full window when there is enough data
+    if 0 < n_val < config.seq_length + 1 <= len(tokens) // 2:
+        n_val = config.seq_length + 1
+    split = len(tokens) - n_val
+
+    train_ds = FinanceDataset(tokens[:split], config.seq_length)
+    val_ds = FinanceDataset(tokens[split:], config.seq_length)
+    print(f"\ntrain: {len(train_ds):,} sequences | val: {len(val_ds):,} sequences "
+          f"(length {config.seq_length})")
+    if len(train_ds) == 0:
+        raise RuntimeError(
+            f"Not enough data for seq_length={config.seq_length}: only {len(tokens):,} tokens.")
+
+    g = torch.Generator().manual_seed(config.seed)
+    train_loader = DataLoader(train_ds, batch_size=config.batch_size, shuffle=True,
+                              generator=g, drop_last=len(train_ds) >= config.batch_size)
+    val_loader = DataLoader(val_ds, batch_size=config.batch_size, shuffle=False)
+    return train_loader, val_loader
+
+
+def create_dataloader(tokenizer, config: FinanceDataConfig, split: str = "train") -> DataLoader:
+    """Backward-compatible single-split helper."""
+    train_loader, val_loader = create_dataloaders(tokenizer, config)
+    return train_loader if split == "train" else val_loader
+
 
 if __name__ == "__main__":
-    print("=" * 60)
-    print("FINANCIAL DATA PIPELINE TEST")
-    print("=" * 60)
+    import argparse
+    import sys
 
-    # Quick smoke test without a real tokenizer
-    class _FakeTok:
-        vocab = {"<EOS>": 3}
-        _VOCAB_SIZE = 8000
-        def encode(self, text):
-            return [hash(w) % self._VOCAB_SIZE for w in text.split()]
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from src.tokenizer.bpe import BPETokenizer
 
-    config = FinanceDataConfig(
-        data_dir="./data",
-        raw_dir="./data/raw",
-        processed_dir="./data/processed",
-        seq_length=128,
-        batch_size=4,
-        force_refresh=False,
-    )
+    parser = argparse.ArgumentParser(description="Smoke-test the data pipeline")
+    parser.add_argument("--offline", action="store_true")
+    args = parser.parse_args()
 
-    tok = _FakeTok()
-    train_loader = create_dataloader(tok, config, split="train")
-    val_loader   = create_dataloader(tok, config, split="val")
-
+    cfg = FinanceDataConfig(seq_length=128, batch_size=4, offline=args.offline,
+                            use_sec_filings=not args.offline, use_gutenberg=not args.offline,
+                            processed_dir="./data/processed_smoke")
+    texts = collect_texts(cfg)
+    tok = BPETokenizer(vocab_size=600)
+    tok.train(texts, verbose=False)
+    train_loader, _ = create_dataloaders(tok, cfg)
     x, y = next(iter(train_loader))
-    print(f"\nSample batch — input shape: {x.shape}, target shape: {y.shape}")
+    print(f"\nSample batch: x {tuple(x.shape)}, y {tuple(y.shape)}")
     print("Pipeline OK.")
