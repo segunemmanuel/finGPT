@@ -10,7 +10,7 @@ Features:
 - Auto device selection (CUDA > Apple MPS > CPU), bf16 autocast on CUDA
 
 Examples:
-    python src/training/train.py                       # default ~17M model
+    python src/training/train.py                       # default ~13.7M model
     python src/training/train.py --preset small        # quick CPU experiment
     python src/training/train.py --resume              # continue from last.pt
     python src/training/train.py --offline --max-steps 200
@@ -38,10 +38,17 @@ from src.model.transformer import FinanceGPT, FinanceGPTConfig, save_checkpoint 
 from src.tokenizer.bpe import BPETokenizer  # noqa: E402
 
 PRESETS = {
-    "small":   dict(embed_dim=128, num_heads=4, num_layers=4, ffn_dim=512),
-    "default": dict(embed_dim=384, num_heads=6, num_layers=6, ffn_dim=1536),
-    "large":   dict(embed_dim=512, num_heads=8, num_layers=8, ffn_dim=2048),
+    "small":   dict(embed_dim=128, num_heads=4, num_layers=4),
+    "default": dict(embed_dim=384, num_heads=6, num_layers=6),
+    "large":   dict(embed_dim=512, num_heads=8, num_layers=8),
 }
+
+
+def ffn_hidden(embed_dim: int, ffn_type: str) -> int:
+    """4x expansion for GELU; 2/3 of that (rounded to 32) for SwiGLU, which keeps params equal."""
+    if ffn_type == "gelu":
+        return 4 * embed_dim
+    return int(round(8 * embed_dim / 3 / 32)) * 32
 
 
 @dataclass
@@ -295,11 +302,12 @@ def generate_sample(model: FinanceGPT, tokenizer: BPETokenizer, prompt: str, max
     return tokenizer.decode(out[0].tolist())
 
 
-def load_or_train_tokenizer(path: Path, vocab_size: int, data_config: FinanceDataConfig) -> BPETokenizer:
+def load_or_train_tokenizer(path: Path, vocab_size: int, data_config: FinanceDataConfig,
+                            normalize_numbers: bool = True) -> BPETokenizer:
     if path.exists():
         return BPETokenizer.from_file(str(path))
     print("No tokenizer found - training one on the same corpus as the model...")
-    tokenizer = BPETokenizer(vocab_size=vocab_size)
+    tokenizer = BPETokenizer(vocab_size=vocab_size, normalize_numbers=normalize_numbers)
     tokenizer.train(collect_texts(data_config))
     tokenizer.save(str(path))
     return tokenizer
@@ -324,6 +332,23 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--offline", action="store_true", help="never hit the network; use cached data")
     p.add_argument("--no-sec", action="store_true")
     p.add_argument("--no-gutenberg", action="store_true")
+    # Data
+    p.add_argument("--tickers", default=None,
+                   help="comma-separated tickers (default: ~50 large S&P 500 companies)")
+    p.add_argument("--forms", default="10-K,10-Q", help="SEC form types, comma-separated")
+    p.add_argument("--filings-per-form", type=int, default=4)
+    p.add_argument("--no-dedup", action="store_true", help="keep repeated boilerplate paragraphs")
+    p.add_argument("--phrasebank-agreement", default="AllAgree",
+                   choices=["AllAgree", "75Agree", "66Agree", "50Agree"])
+    p.add_argument("--no-normalize-numbers", action="store_true",
+                   help="new tokenizers keep raw digits instead of <NUM>/<PCT>/<USD>")
+    # Architecture
+    p.add_argument("--pos-encoding", choices=["rope", "learned"], default="rope")
+    p.add_argument("--norm", choices=["rmsnorm", "layernorm"], default="rmsnorm")
+    p.add_argument("--ffn", choices=["swiglu", "gelu"], default="swiglu")
+    p.add_argument("--no-tie", action="store_true", help="separate LM head and token embedding")
+    p.add_argument("--legacy-arch", action="store_true",
+                   help="original GPT-2 style: learned positions, LayerNorm, GELU, untied")
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--eval-every", type=int, default=200)
     p.add_argument("--seed", type=int, default=1337)
@@ -343,6 +368,11 @@ def main(argv=None) -> None:
         batch_size=args.batch_size,
         use_sec_filings=not args.no_sec,
         use_gutenberg=not args.no_gutenberg,
+        sec_tickers=[t.strip().upper() for t in args.tickers.split(",")] if args.tickers else None,
+        sec_forms=tuple(f.strip().upper() for f in args.forms.split(",") if f.strip()),
+        sec_filings_per_form=args.filings_per_form,
+        dedup_paragraphs=not args.no_dedup,
+        phrasebank_agreement=args.phrasebank_agreement,
         offline=args.offline,
         seed=args.seed,
     )
@@ -360,13 +390,22 @@ def main(argv=None) -> None:
         seed=args.seed,
     )
 
-    tokenizer = load_or_train_tokenizer(ckpt_dir / "tokenizer.json", args.vocab_size, data_config)
+    tokenizer = load_or_train_tokenizer(ckpt_dir / "tokenizer.json", args.vocab_size, data_config,
+                                        normalize_numbers=not args.no_normalize_numbers)
 
+    if args.legacy_arch:
+        arch = dict(pos_encoding="learned", norm="layernorm", ffn_type="gelu", tie_weights=False)
+    else:
+        arch = dict(pos_encoding=args.pos_encoding, norm=args.norm, ffn_type=args.ffn,
+                    tie_weights=not args.no_tie)
+    preset = PRESETS[args.preset]
     model_config = FinanceGPTConfig(
         vocab_size=len(tokenizer),
         max_seq_len=max(512, args.seq_length),
         dropout=args.dropout,
-        **PRESETS[args.preset],
+        ffn_dim=ffn_hidden(preset["embed_dim"], arch["ffn_type"]),
+        **preset,
+        **arch,
     )
     model = FinanceGPT(model_config)
     print(f"FinanceGPT ({args.preset}): {model.num_parameters():,} parameters")

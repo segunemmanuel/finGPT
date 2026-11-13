@@ -10,6 +10,11 @@ This is how GPT-2/3/4 tokenize text:
 Implementation notes:
 - Training updates pair counts incrementally (only words that contain the
   merged pair are touched), so learning thousands of merges stays fast.
+- Optional number normalization (`normalize_numbers=True`) replaces dollar
+  amounts, percentages and other numbers with the atomic tokens <USD>,
+  <PCT> and <NUM> before BPE, so the model learns "revenue rose <PCT>"
+  instead of memorising digit fragments. Four-digit years (1900-2099) are
+  kept as text, since they carry meaning.
 - Encoding uses merge *ranks* (GPT-2 style): repeatedly merge the
   lowest-ranked pair present in the word. This produces exactly the same
   tokens as applying every merge in training order, but costs
@@ -41,6 +46,32 @@ PAD_ID, UNK_ID, BOS_ID, EOS_ID = 0, 1, 2, 3
 # Pre-tokenization: split into words, keeping a leading space attached
 PRETOKENIZE_PATTERN = r"""'s|'t|'re|'ve|'m|'ll|'d| ?\w+| ?\d+| ?[^\s\w]+|\s+(?!\S)|\s+"""
 
+NUMBER_TOKENS = ("<NUM>", "<PCT>", "<USD>")
+
+_NUM = r"\d+(?:,\d{3})*(?:\.\d+)?|\.\d+"
+_SCALE = r"(?:\s*(?:thousand|million|billion|trillion|bn|mm|[kmb])\b)?"
+_NUMBER_RE = re.compile(
+    rf"(?P<usd>(?:US)?\$\s?(?:{_NUM}){_SCALE})"
+    rf"|(?P<pct>(?:{_NUM})\s?(?:%|percent\b|per\s?cent\b))"
+    rf"|(?P<year>\b(?:19|20)\d{{2}}\b)"
+    rf"|(?P<num>(?<![\w.])(?:{_NUM}){_SCALE}(?!\w|[.,\-]\w))",
+    re.IGNORECASE,
+)
+_SPECIAL_SPLIT_RE = re.compile(r"( ?)(<NUM>|<PCT>|<USD>)")
+
+
+def normalize_numbers(text: str) -> str:
+    """Replace numeric expressions with <USD>/<PCT>/<NUM>; keep years."""
+    def repl(m: re.Match) -> str:
+        if m.group("year"):
+            return m.group(0)
+        if m.group("usd"):
+            return "<USD>"
+        if m.group("pct"):
+            return "<PCT>"
+        return "<NUM>"
+    return _NUMBER_RE.sub(repl, text)
+
 
 class BPETokenizer:
     """
@@ -50,8 +81,9 @@ class BPETokenizer:
     - merges: ordered list of (left, right) merge rules
     """
 
-    def __init__(self, vocab_size: int = 8000):
+    def __init__(self, vocab_size: int = 8000, normalize_numbers: bool = False):
         self.vocab_size = vocab_size
+        self.normalize_numbers = normalize_numbers
         self.vocab: Dict[str, int] = {}
         self.inverse_vocab: Dict[int, str] = {}
         self.merges: List[Tuple[str, str]] = []
@@ -98,8 +130,10 @@ class BPETokenizer:
 
         word_counts: Dict[str, int] = defaultdict(int)
         for text in texts:
-            for word in self.pattern.findall(text.lower()):
-                word_counts[word] += 1
+            for piece, is_special in self._segments(text):
+                if not is_special:
+                    for word in self.pattern.findall(piece):
+                        word_counts[word] += 1
 
         words: List[List[str]] = [list(w) for w in word_counts]
         freqs: List[int] = list(word_counts.values())
@@ -220,23 +254,53 @@ class BPETokenizer:
             self._cache[word] = ids
         return ids
 
+    def _segments(self, text: str):
+        """
+        Yield (piece, is_special) segments of lowercased text. With number
+        normalization on, <NUM>/<PCT>/<USD> come out as atomic segments and
+        the single space before each one is absorbed into it.
+        """
+        if not self.normalize_numbers:
+            yield text.lower(), False
+            return
+        text = normalize_numbers(text)
+        pos = 0
+        for m in _SPECIAL_SPLIT_RE.finditer(text):
+            if m.start() > pos:
+                yield text[pos:m.start()].lower(), False
+            yield m.group(2), True
+            pos = m.end()
+        if pos < len(text):
+            yield text[pos:].lower(), False
+
     def encode(self, text: str, add_bos: bool = False, add_eos: bool = False) -> List[int]:
         """Encode text to token IDs (text is lowercased)."""
         ids: List[int] = [self.bos_id] if add_bos else []
-        for word in self.pattern.findall(text.lower()):
-            ids.extend(self._encode_word(word))
+        for piece, is_special in self._segments(text):
+            if is_special:
+                ids.append(self.vocab.get(piece, self.unk_id))
+                continue
+            for word in self.pattern.findall(piece):
+                ids.extend(self._encode_word(word))
         if add_eos:
             ids.append(self.eos_id)
         return ids
 
     def decode(self, token_ids: List[int], skip_special: bool = True) -> str:
-        """Decode token IDs back to text."""
-        out = []
+        """
+        Decode token IDs back to text. Control tokens (<PAD>, <BOS>, ...) are
+        dropped when skip_special; number placeholders are always shown, with
+        the space that encoding absorbed put back.
+        """
+        out: List[str] = []
         for i in token_ids:
             tok = self.inverse_vocab.get(int(i))
             if tok is None:
                 continue
-            if skip_special and tok in self.special_tokens:
+            if tok in NUMBER_TOKENS:
+                if out and not out[-1].endswith((" ", "\n", "(", "$")):
+                    tok = " " + tok
+            elif skip_special and tok in self.special_tokens:
                 continue
             out.append(tok)
         return "".join(out)
@@ -246,7 +310,8 @@ class BPETokenizer:
 
     # ---------------------------------------------------------- persistence
     def save(self, path: str) -> None:
-        data = {"vocab": self.vocab, "merges": self.merges, "vocab_size": self.vocab_size}
+        data = {"vocab": self.vocab, "merges": self.merges, "vocab_size": self.vocab_size,
+                "normalize_numbers": self.normalize_numbers}
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w") as f:
             json.dump(data, f, indent=2)
@@ -258,8 +323,10 @@ class BPETokenizer:
         self.vocab = {k: int(v) for k, v in data["vocab"].items()}
         self.merges = [tuple(m) for m in data["merges"]]
         self.vocab_size = data.get("vocab_size", len(self.vocab))
+        self.normalize_numbers = bool(data.get("normalize_numbers", False))
         self._rebuild_lookups()
-        print(f"Loaded tokenizer with vocab size {len(self.vocab):,}")
+        print(f"Loaded tokenizer with vocab size {len(self.vocab):,}"
+              + (" (number normalization on)" if self.normalize_numbers else ""))
         return self
 
     @classmethod
@@ -276,7 +343,7 @@ if __name__ == "__main__":
         "The board declared a quarterly dividend of $0.24 per share.",
     ] * 100
 
-    tokenizer = BPETokenizer(vocab_size=500)
+    tokenizer = BPETokenizer(vocab_size=500, normalize_numbers=True)
     tokenizer.train(sample_texts)
 
     test_text = "Apple's quarterly revenue increased by 12%."

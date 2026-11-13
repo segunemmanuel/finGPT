@@ -3,20 +3,27 @@ FinanceGPT web UI.
 
     python app.py                                  # http://localhost:5000
     python app.py --checkpoint checkpoints/finetuned_best.pt --port 8000
+
+Two modes: free-form generation, and "Ask a filing" (retrieval over the
+latest 10-K/10-Q of a ticker; see src/rag.py).
 """
 
 import argparse
+import re
 import threading
 
 import torch
 from flask import Flask, jsonify, render_template_string, request
 
 from src.inference import DEFAULT_CHECKPOINT, DEFAULT_TOKENIZER, generate_text, load
+from src.rag import FilingIndex, answer
 
 app = Flask(__name__)
 _model = None
 _tokenizer = None
 _lock = threading.Lock()  # one generation at a time keeps CPU usage predictable
+_indexes: dict = {}       # (ticker, form) -> FilingIndex, built on first question
+_settings = {"data_dir": "./data/raw", "offline": False}
 
 
 def _clamp(value, lo, hi, cast):
@@ -61,12 +68,31 @@ HTML = """<!DOCTYPE html>
   .ctrl { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #8b949e; }
   .ctrl input[type=range] { width: 100px; accent-color: #58a6ff; }
   .ctrl span { min-width: 28px; }
+  .tabs { margin-left: auto; display: flex; gap: 4px; }
+  .tabs button { background: transparent; color: #8b949e; border: 1px solid #30363d; border-radius: 6px;
+                 padding: 4px 12px; font-size: 13px; cursor: pointer; }
+  .tabs button.active { background: #21262d; color: #e1e4e8; border-color: #58a6ff; }
+  .ask-row { display: none; gap: 8px; margin-bottom: 10px; align-items: center; font-size: 12px; color: #8b949e; }
+  body.ask .ask-row { display: flex; }
+  body.ask .controls { display: none; }
+  .ask-row input, .ask-row select { background: #161b22; border: 1px solid #30363d; border-radius: 6px;
+                 color: #e1e4e8; padding: 6px 8px; font-size: 13px; }
+  .ask-row input { width: 90px; text-transform: uppercase; }
+  .section-title { font-size: 11px; color: #8b949e; margin: 10px 0 4px; font-weight: 600; letter-spacing: .5px; }
+  .section-title:first-child { margin-top: 0; }
+  details { margin-top: 10px; font-size: 12px; color: #8b949e; }
+  details p { margin: 6px 0; padding-left: 8px; border-left: 2px solid #30363d; white-space: normal; }
+  @media (max-width: 600px) { header { flex-wrap: wrap; } .tabs { margin-left: 0; } }
 </style>
 </head>
 <body>
 <header>
   <h1>FinanceGPT</h1>
   <span>Local Model</span>
+  <div class="tabs">
+    <button id="tabGen" class="active" onclick="setMode('gen')">Generate</button>
+    <button id="tabAsk" onclick="setMode('ask')">Ask a filing</button>
+  </div>
 </header>
 <div id="chat">
   <div class="msg bot">
@@ -78,6 +104,11 @@ HTML = """<!DOCTYPE html>
   </div>
 </div>
 <footer>
+  <div class="ask-row">
+    Ticker <input id="ticker" value="AAPL" maxlength="8">
+    Form <select id="form"><option>10-K</option><option>10-Q</option></select>
+    <span>Answers quote the filing; sources are shown under each reply.</span>
+  </div>
   <div class="input-row">
     <textarea id="prompt" placeholder="Enter a financial prompt..." rows="1"></textarea>
     <button id="send" onclick="sendMessage()">Generate</button>
@@ -112,10 +143,46 @@ function escHtml(t) {
   return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
+let mode = 'gen';
+function setMode(m) {
+  mode = m;
+  document.body.classList.toggle('ask', m === 'ask');
+  document.getElementById('tabGen').classList.toggle('active', m === 'gen');
+  document.getElementById('tabAsk').classList.toggle('active', m === 'ask');
+  promptEl.placeholder = m === 'ask' ? 'Ask about the filing, e.g. "What are the main risk factors?"'
+                                     : 'Enter a financial prompt...';
+  document.getElementById('send').textContent = m === 'ask' ? 'Ask' : 'Generate';
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function renderAnswer(bubble, data) {
+  bubble.textContent = '';
+  bubble.appendChild(el('div', 'section-title', 'FROM THE FILING · ' + data.title));
+  bubble.appendChild(el('div', '', data.extractive));
+  if (data.generated) {
+    bubble.appendChild(el('div', 'section-title', 'FINANCEGPT (experimental)'));
+    bubble.appendChild(el('div', '', data.generated));
+  }
+  if (data.sources && data.sources.length) {
+    const d = el('details');
+    d.appendChild(el('summary', '', data.sources.length + ' source passages'));
+    data.sources.forEach((s, i) => d.appendChild(
+      el('p', '', '[' + (i + 1) + '] ' + (s.section || '') + '\n' + s.text)));
+    bubble.appendChild(d);
+  }
+}
+
 async function sendMessage() {
   const prompt = promptEl.value.trim();
   if (!prompt) return;
   promptEl.value = '';
+  if (mode === 'ask') return sendQuestion(prompt);
 
   addMsg('user', prompt);
   const typing = addMsg('bot', 'Generating...');
@@ -139,6 +206,31 @@ async function sendMessage() {
   } catch(e) {
     typing.querySelector('.bubble').textContent = 'Error: ' + e.message;
   }
+  document.getElementById('send').disabled = false;
+  promptEl.focus();
+}
+
+async function sendQuestion(question) {
+  const ticker = document.getElementById('ticker').value.trim().toUpperCase();
+  const form = document.getElementById('form').value;
+  addMsg('user', '[' + ticker + ' ' + form + '] ' + question);
+  const typing = addMsg('bot', 'Reading the filing... (the first question per filing downloads it)');
+  typing.classList.add('typing');
+  document.getElementById('send').disabled = true;
+  try {
+    const res = await fetch('/ask', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ticker, form, question})
+    });
+    const data = await res.json();
+    typing.classList.remove('typing');
+    if (data.error) typing.querySelector('.bubble').textContent = data.error;
+    else renderAnswer(typing.querySelector('.bubble'), data);
+  } catch(e) {
+    typing.querySelector('.bubble').textContent = 'Error: ' + e.message;
+  }
+  chat.scrollTop = chat.scrollHeight;
   document.getElementById('send').disabled = false;
   promptEl.focus();
 }
@@ -186,6 +278,33 @@ def generate():
     return jsonify({"output": output})
 
 
+@app.route("/ask", methods=["POST"])
+def ask():
+    data = request.get_json(silent=True) or {}
+    ticker = str(data.get("ticker", "")).strip().upper()
+    form = str(data.get("form", "10-K")).strip().upper()
+    question = str(data.get("question", "")).strip()
+    if not ticker or not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", ticker):
+        return jsonify({"error": "Enter a valid ticker, e.g. AAPL"}), 400
+    if form not in ("10-K", "10-Q"):
+        return jsonify({"error": "form must be 10-K or 10-Q"}), 400
+    if not question or len(question) > 500:
+        return jsonify({"error": "Ask a question (max 500 characters)"}), 400
+
+    key = (ticker, form)
+    try:
+        if key not in _indexes:
+            if len(_indexes) >= 20:
+                _indexes.pop(next(iter(_indexes)))
+            _indexes[key] = FilingIndex.from_ticker(ticker, form, _settings["data_dir"],
+                                                    _settings["offline"])
+        with _lock, torch.inference_mode():
+            result = answer(_indexes[key], question, _model, _tokenizer)
+    except (ValueError, LookupError) as e:
+        return jsonify({"error": str(e)}), 404
+    return jsonify(result)
+
+
 def main() -> None:
     global _model, _tokenizer
     p = argparse.ArgumentParser(description="FinanceGPT web UI")
@@ -193,7 +312,10 @@ def main() -> None:
     p.add_argument("--tokenizer", default=DEFAULT_TOKENIZER)
     p.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to expose on your network")
     p.add_argument("--port", type=int, default=5000)
+    p.add_argument("--data-dir", default="./data/raw", help="filing cache for 'Ask a filing'")
+    p.add_argument("--offline", action="store_true", help="only answer from cached filings")
     args = p.parse_args()
+    _settings.update(data_dir=args.data_dir, offline=args.offline)
 
     print("Loading FinanceGPT...")
     _model, _tokenizer = load(args.checkpoint, args.tokenizer)

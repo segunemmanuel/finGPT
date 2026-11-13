@@ -21,6 +21,7 @@ from src.training.finetune import IGNORE, InstructionDataset
 from src.training.train import warmup_cosine
 
 TINY = dict(vocab_size=300, embed_dim=32, num_heads=4, num_layers=2, max_seq_len=64, ffn_dim=64, dropout=0.0)
+LEGACY = dict(pos_encoding="learned", norm="layernorm", ffn_type="gelu", tie_weights=False)
 
 
 @pytest.fixture(scope="module")
@@ -81,15 +82,15 @@ def test_attention_is_causal_and_paths_agree():
     torch.manual_seed(0)
     attn = CausalSelfAttention(embed_dim=32, num_heads=4, dropout=0.0, max_seq_len=16).eval()
     x = torch.randn(2, 10, 32)
-    explicit = attn(x, store_attention=True)
+    explicit, _ = attn(x, store_attention=True)
     w = attn.attention_weights
     assert torch.all(w.triu(diagonal=1) == 0)
     assert torch.allclose(w.sum(-1), torch.ones_like(w.sum(-1)))
-    assert torch.allclose(attn(x), explicit, atol=1e-5)
+    assert torch.allclose(attn(x)[0], explicit, atol=1e-5)
     # Changing a future token must not change earlier outputs
     x2 = x.clone()
     x2[:, -1] += 1.0
-    assert torch.allclose(attn(x2)[:, :-1], explicit[:, :-1], atol=1e-5)
+    assert torch.allclose(attn(x2)[0][:, :-1], explicit[:, :-1], atol=1e-5)
 
 
 def test_forward_loss_and_generate():
@@ -197,7 +198,7 @@ def test_loads_colab_checkpoint_with_pickled_main_config(tmp_path, monkeypatch):
 
 def test_legacy_src_state_dict_converts():
     torch.manual_seed(0)
-    model = FinanceGPT(FinanceGPTConfig(**TINY)).eval()
+    model = FinanceGPT(FinanceGPTConfig(**TINY, **LEGACY)).eval()
     legacy = {}
     for k, v in model.state_dict().items():
         k2 = (k.replace("token_emb.", "token_embedding.").replace("pos_emb.", "position_embedding.")
@@ -215,7 +216,7 @@ def test_legacy_src_state_dict_converts():
 
 
 def test_save_load_roundtrip_is_weights_only(tmp_path):
-    model = FinanceGPT(FinanceGPTConfig(**TINY))
+    model = FinanceGPT(FinanceGPTConfig(**TINY, **LEGACY))
     save_checkpoint(tmp_path / "m.pt", model, global_step=3)
     torch.load(tmp_path / "m.pt", weights_only=True)  # plain data only
     loaded, ckpt = load_checkpoint(tmp_path / "m.pt")

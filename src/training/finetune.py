@@ -17,7 +17,7 @@ import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -101,6 +101,35 @@ INSTRUCTION_DATA: List[Tuple[str, str]] = [
      "critical accounting policies, and forward-looking statements about expected future performance."),
 ]
 
+def make_context_qa_examples(n: int = 80, seed: int = 0) -> List[Tuple[str, str]]:
+    """
+    Synthetic reading-comprehension pairs in the filing-Q&A format: a short
+    context of earnings sentences, a question about one of them, and that
+    sentence as the answer. Teaches the model to copy from the context
+    rather than invent, which is what src/rag.py relies on.
+    """
+    import random
+    from src.data.dataset import SyntheticFinanceGenerator
+    from src.rag import QA_INSTRUCTION
+
+    rng = random.Random(seed)
+    g = SyntheticFinanceGenerator(seed=seed)
+    out = []
+    for _ in range(n):
+        companies = rng.sample(g.companies, 3)
+        facts = []
+        for co in companies:
+            m, d = rng.choice(g.metrics), rng.choice(g.directions)
+            pct, per = rng.choice(g.percentages), rng.choice(g.time_periods)
+            facts.append((co, m, f"{co}'s {m} {d} {pct} {per}."))
+        co, m, sentence = rng.choice(facts)
+        question = rng.choice([f"How did {co}'s {m} change?", f"What happened to {m} at {co}?",
+                               f"Did {co}'s {m} go up or down?"])
+        context = " ".join(f[2] for f in facts)
+        out.append((f"{QA_INSTRUCTION}\nContext: {context}\nQuestion: {question}", sentence))
+    return out
+
+
 PROMPT_TEMPLATE = "### Instruction: {instruction}\n### Response:"
 
 
@@ -147,6 +176,7 @@ class FinetuneConfig:
     max_grad_norm: float = 1.0
     seq_length: int = 256
     freeze_embeddings: bool = True
+    num_context_qa: int = 80          # synthetic filing-Q&A examples (0 to disable)
     checkpoint_dir: str = "./checkpoints"
     log_every_n_steps: int = 5
     device: str = "auto"
@@ -154,7 +184,9 @@ class FinetuneConfig:
 
 class Finetuner:
     def __init__(self, model: FinanceGPT, tokenizer: BPETokenizer, config: FinetuneConfig,
-                 data: List[Tuple[str, str]] = INSTRUCTION_DATA):
+                 data: Optional[List[Tuple[str, str]]] = None):
+        if data is None:
+            data = INSTRUCTION_DATA + make_context_qa_examples(config.num_context_qa)
         self.model, self.tokenizer, self.config = model, tokenizer, config
         self.device = pick_device(config.device)
         self.model.to(self.device)
@@ -218,6 +250,7 @@ def main(argv=None) -> None:
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--train-embeddings", action="store_true")
+    p.add_argument("--context-qa", type=int, default=80, help="synthetic filing-Q&A examples")
     p.add_argument("--checkpoint-dir", default="./checkpoints")
     p.add_argument("--device", default="auto")
     args = p.parse_args(argv)
@@ -226,7 +259,7 @@ def main(argv=None) -> None:
     print(f"Loaded pre-trained model: {model.num_parameters():,} params")
 
     cfg = FinetuneConfig(num_epochs=args.epochs, learning_rate=args.lr, batch_size=args.batch_size,
-                         freeze_embeddings=not args.train_embeddings,
+                         freeze_embeddings=not args.train_embeddings, num_context_qa=args.context_qa,
                          checkpoint_dir=args.checkpoint_dir, device=args.device)
     Finetuner(model, tokenizer, cfg).train()
 
