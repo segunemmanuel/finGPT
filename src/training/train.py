@@ -1,484 +1,427 @@
 """
-FinanceGPT Training Loop
+FinanceGPT pre-training.
 
-Optimized for CPU training:
-- Gradient accumulation (simulate larger batches)
-- Mixed precision where beneficial
-- Gradient checkpointing (trade compute for memory)
-- Learning rate scheduling
-- Checkpointing and logging
+Features:
+- Gradient accumulation (effective batch = batch_size * grad_accum)
+- Linear warmup + cosine decay, scheduled per optimizer step
+- AdamW with weight decay on matrices only (not biases / LayerNorm / embeddings)
+- Gradient clipping, periodic validation, best/last checkpoints
+- True resume (model, optimizer, scheduler, step, epoch)
+- Auto device selection (CUDA > Apple MPS > CPU), bf16 autocast on CUDA
 
-Expected training time on modern CPU:
-- ~10M params, ~500K tokens: 2-4 hours
+Examples:
+    python src/training/train.py                       # default ~13.7M model
+    python src/training/train.py --preset small        # quick CPU experiment
+    python src/training/train.py --resume              # continue from last.pt
+    python src/training/train.py --offline --max-steps 200
 """
 
-import os
-import sys
-import time
+import argparse
 import json
 import math
+import sys
+import time
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from dataclasses import dataclass, asdict
-from typing import Optional, Dict, Any
+from typing import Dict, Optional
+
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import LambdaLR
 
-# Add parent to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from model.transformer import FinanceGPT, FinanceGPTConfig
-from tokenizer.bpe import BPETokenizer
-from data.dataset import FinanceDataConfig, create_dataloader
+from src.data.dataset import FinanceDataConfig, collect_texts, create_dataloaders  # noqa: E402
+from src.model.transformer import FinanceGPT, FinanceGPTConfig, save_checkpoint  # noqa: E402
+from src.tokenizer.bpe import BPETokenizer  # noqa: E402
+
+PRESETS = {
+    "small":   dict(embed_dim=128, num_heads=4, num_layers=4),
+    "default": dict(embed_dim=384, num_heads=6, num_layers=6),
+    "large":   dict(embed_dim=512, num_heads=8, num_layers=8),
+}
+
+
+def ffn_hidden(embed_dim: int, ffn_type: str) -> int:
+    """4x expansion for GELU; 2/3 of that (rounded to 32) for SwiGLU, which keeps params equal."""
+    if ffn_type == "gelu":
+        return 4 * embed_dim
+    return int(round(8 * embed_dim / 3 / 32)) * 32
 
 
 @dataclass
 class TrainingConfig:
-    """Training hyperparameters."""
-    
-    # Training duration
-    num_epochs: int = 10
-    max_steps: Optional[int] = None  # Override epochs if set
-    
-    # Batch size and accumulation
-    batch_size: int = 8
-    gradient_accumulation_steps: int = 4  # Effective batch = 8 * 4 = 32
-    
-    # Learning rate
+    num_epochs: int = 5
+    max_steps: Optional[int] = None          # optimizer steps; overrides epochs if reached first
+    gradient_accumulation_steps: int = 4
     learning_rate: float = 3e-4
     min_lr: float = 1e-5
-    warmup_steps: int = 100
-    
-    # Regularization
-    weight_decay: float = 0.01
-    max_grad_norm: float = 1.0  # Gradient clipping
-    
-    # Checkpointing
+    warmup_steps: int = 50
+    weight_decay: float = 0.1
+    max_grad_norm: float = 1.0
     checkpoint_dir: str = "./checkpoints"
     save_every_n_steps: int = 500
-    
-    # Logging
     log_every_n_steps: int = 10
-    eval_every_n_steps: int = 100
+    eval_every_n_steps: int = 200
+    sample_every_n_steps: int = 200
+    sample_prompt: str = "The company reported"
+    device: str = "auto"
+    seed: int = 1337
+
+
+def pick_device(name: str = "auto") -> torch.device:
+    if name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def warmup_cosine(step: int, warmup: int, total: int, base_lr: float, min_lr: float) -> float:
+    """LR multiplier: linear warmup to 1, then cosine decay to min_lr/base_lr."""
+    if warmup > 0 and step < warmup:
+        return (step + 1) / warmup
+    progress = min(1.0, (step - warmup) / max(1, total - warmup))
+    floor = min_lr / base_lr
+    return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * progress))
 
 
 class Trainer:
-    """
-    Training manager for FinanceGPT.
-    
-    Handles:
-    - Training loop
-    - Gradient accumulation
-    - Learning rate scheduling
-    - Checkpointing
-    - Logging
-    """
-    
-    def __init__(
-        self,
-        model: FinanceGPT,
-        tokenizer: BPETokenizer,
-        train_config: TrainingConfig,
-        data_config: FinanceDataConfig,
-    ):
-        self.model     = model
+    def __init__(self, model: FinanceGPT, tokenizer: BPETokenizer,
+                 train_config: TrainingConfig, data_config: FinanceDataConfig):
+        self.model = model
         self.tokenizer = tokenizer
-        self.train_config = train_config
+        self.cfg = train_config
         self.data_config = data_config
-        
-        # Setup device (CPU for this project)
-        self.device = torch.device("cpu")
+
+        self.device = pick_device(train_config.device)
         self.model.to(self.device)
-        
         print(f"Training on: {self.device}")
-        
-        # Create checkpoint directory
-        Path(train_config.checkpoint_dir).mkdir(parents=True, exist_ok=True)
-        
-        # Setup optimizer
-        self.optimizer = self._create_optimizer()
-        
-        # Setup dataloaders
-        self.train_loader = create_dataloader(tokenizer, data_config, split="train")
-        self.val_loader   = create_dataloader(tokenizer, data_config, split="val")
 
-        # Setup scheduler
-        total_steps = len(self.train_loader) * train_config.num_epochs
+        self.amp = (torch.autocast("cuda", dtype=torch.bfloat16)
+                    if self.device.type == "cuda" and torch.cuda.is_bf16_supported() else nullcontext())
+
+        self.ckpt_dir = Path(train_config.checkpoint_dir)
+        self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+        self.train_loader, self.val_loader = create_dataloaders(tokenizer, data_config)
+
+        self.steps_per_epoch = max(1, len(self.train_loader) // train_config.gradient_accumulation_steps)
+        self.total_steps = self.steps_per_epoch * train_config.num_epochs
         if train_config.max_steps:
-            total_steps = min(total_steps, train_config.max_steps)
-        
-        self.scheduler = CosineAnnealingLR(
-            self.optimizer,
-            T_max=total_steps,
-            eta_min=train_config.min_lr
-        )
-        
-        # Training state
+            self.total_steps = min(self.total_steps, train_config.max_steps)
+
+        self.optimizer = self._create_optimizer()
+        self.scheduler = LambdaLR(self.optimizer, lambda s: warmup_cosine(
+            s, train_config.warmup_steps, self.total_steps, train_config.learning_rate, train_config.min_lr))
+
         self.global_step = 0
-        self.best_loss = float('inf')
+        self.start_epoch = 0
+        self.best_val_loss = float("inf")
         self.training_log = []
-    
+        self._last_eval: Dict[str, float] = {}
+        self._last_eval_step = -1
+
     def _create_optimizer(self) -> AdamW:
-        """Create AdamW optimizer with weight decay."""
-        # Separate parameters for weight decay
-        decay_params = []
-        no_decay_params = []
-        
-        for name, param in self.model.named_parameters():
-            if param.requires_grad:
-                if 'bias' in name or 'ln' in name or 'embedding' in name:
-                    no_decay_params.append(param)
-                else:
-                    decay_params.append(param)
-        
-        optimizer_groups = [
-            {"params": decay_params, "weight_decay": self.train_config.weight_decay},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ]
-        
-        return AdamW(optimizer_groups, lr=self.train_config.learning_rate)
-    
-    def _get_lr(self) -> float:
-        """Get current learning rate with warmup."""
-        if self.global_step < self.train_config.warmup_steps:
-            # Linear warmup
-            return self.train_config.learning_rate * (self.global_step / self.train_config.warmup_steps)
-        return self.scheduler.get_last_lr()[0]
-    
-    def train_step(self, batch) -> float:
-        """Single training step."""
-        input_ids, targets = batch
-        input_ids = input_ids.to(self.device)
-        targets = targets.to(self.device)
-        
-        # Forward pass
-        logits = self.model(input_ids)
-        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+        decay, no_decay = [], []
+        for name, p in self.model.named_parameters():
+            if not p.requires_grad:
+                continue
+            (decay if p.dim() >= 2 and "emb" not in name else no_decay).append(p)
+        groups = [{"params": decay, "weight_decay": self.cfg.weight_decay},
+                  {"params": no_decay, "weight_decay": 0.0}]
+        kwargs = {"fused": True} if self.device.type == "cuda" else {}
+        return AdamW(groups, lr=self.cfg.learning_rate, betas=(0.9, 0.95), **kwargs)
 
-        # Scale loss for gradient accumulation
-        loss = loss / self.train_config.gradient_accumulation_steps
-        
-        # Backward pass
-        loss.backward()
-        
-        return loss.item() * self.train_config.gradient_accumulation_steps
-    
+    # ------------------------------------------------------------------ loops
+    def _optimizer_step(self) -> float:
+        grad_norm = nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.max_grad_norm)
+        self.optimizer.step()
+        self.scheduler.step()
+        self.optimizer.zero_grad(set_to_none=True)
+        self.global_step += 1
+        return float(grad_norm)
+
+    def _done(self) -> bool:
+        return bool(self.cfg.max_steps) and self.global_step >= self.cfg.max_steps
+
     def train_epoch(self, epoch: int) -> Dict[str, float]:
-        """Train for one epoch."""
         self.model.train()
-        
-        total_loss = 0.0
-        num_batches = 0
-        epoch_start = time.time()
-        
-        accumulated_loss = 0.0
-        
-        for batch_idx, batch in enumerate(self.train_loader):
-            # Accumulate gradients
-            loss = self.train_step(batch)
-            accumulated_loss += loss
-            
-            # Update weights every gradient_accumulation_steps
-            if (batch_idx + 1) % self.train_config.gradient_accumulation_steps == 0:
-                # Clip gradients
-                nn.utils.clip_grad_norm_(
-                    self.model.parameters(), 
-                    self.train_config.max_grad_norm
-                )
-                
-                # Apply warmup
-                if self.global_step < self.train_config.warmup_steps:
-                    lr = self._get_lr()
-                    for param_group in self.optimizer.param_groups:
-                        param_group['lr'] = lr
-                
-                # Optimizer step
-                self.optimizer.step()
-                self.scheduler.step()
-                self.optimizer.zero_grad()
-                
-                self.global_step += 1
-                total_loss += accumulated_loss
-                num_batches += 1
-                
-                # Periodic sample generation
-                if self.global_step % self.train_config.eval_every_n_steps == 0:
-                    sample = generate_sample(self.model, self.tokenizer, "The company reported")
-                    print(f"\n  [Sample @ step {self.global_step}] {sample}\n")
-                    self.model.train()
+        accum = self.cfg.gradient_accumulation_steps
+        t0 = time.time()
+        window_loss, window_micro, epoch_loss, epoch_micro, tokens_seen = 0.0, 0, 0.0, 0, 0
+        pending = 0
 
-                # Logging
-                if self.global_step % self.train_config.log_every_n_steps == 0:
-                    avg_loss = accumulated_loss
-                    lr = self._get_lr()
-                    perplexity = math.exp(min(avg_loss, 20))  # Cap to avoid overflow
-                    
-                    elapsed = time.time() - epoch_start
-                    tokens_per_sec = (batch_idx + 1) * self.data_config.batch_size * self.data_config.seq_length / elapsed
-                    
-                    log_entry = {
-                        "step": self.global_step,
-                        "loss": avg_loss,
-                        "perplexity": perplexity,
-                        "lr": lr,
-                        "tokens_per_sec": tokens_per_sec,
-                    }
-                    self.training_log.append(log_entry)
-                    
-                    print(f"  Step {self.global_step:5d} | "
-                          f"Loss: {avg_loss:.4f} | "
-                          f"PPL: {perplexity:.2f} | "
-                          f"LR: {lr:.2e} | "
-                          f"Tok/s: {tokens_per_sec:.0f}")
-                
-                # Checkpointing
-                if self.global_step % self.train_config.save_every_n_steps == 0:
-                    self.save_checkpoint(f"step_{self.global_step}")
-                
-                # Max steps check
-                if self.train_config.max_steps and self.global_step >= self.train_config.max_steps:
-                    break
-                
-                accumulated_loss = 0.0
-        
-        epoch_time = time.time() - epoch_start
-        avg_epoch_loss = total_loss / max(num_batches, 1)
-        
-        return {
-            "epoch": epoch,
-            "loss": avg_epoch_loss,
-            "perplexity": math.exp(min(avg_epoch_loss, 20)),
-            "time": epoch_time,
-        }
-    
-    def eval_epoch(self) -> Dict[str, float]:
-        """Evaluate on validation set."""
-        self.model.eval()
-        total_loss = 0.0
-        num_batches = 0
+        for batch_idx, (x, y) in enumerate(self.train_loader):
+            x, y = x.to(self.device), y.to(self.device)
+            with self.amp:
+                _, loss = self.model(x, targets=y)
+            (loss / accum).backward()
+            pending += 1
 
-        with torch.no_grad():
-            for batch in self.val_loader:
-                input_ids, targets = batch
-                input_ids = input_ids.to(self.device)
-                targets   = targets.to(self.device)
-                logits = self.model(input_ids)
-                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
-                total_loss += loss.item()
-                num_batches += 1
+            window_loss += loss.item()
+            window_micro += 1
+            epoch_loss += loss.item()
+            epoch_micro += 1
+            tokens_seen += x.numel()
 
-        avg_loss = total_loss / max(num_batches, 1)
-        return {
-            "val_loss": avg_loss,
-            "val_perplexity": math.exp(min(avg_loss, 20)),
-        }
+            last_batch = batch_idx + 1 == len(self.train_loader)
+            if pending < accum and not last_batch:
+                continue
+            if pending < accum:  # rescale a partial accumulation at epoch end
+                for p in self.model.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(accum / pending)
+            pending = 0
+            grad_norm = self._optimizer_step()
+            step = self.global_step
 
-    def train(self):
-        """Full training loop."""
-        print("\n" + "=" * 60)
-        print("TRAINING STARTED")
-        print("=" * 60)
-        print(f"\nConfig:")
-        print(f"  Epochs: {self.train_config.num_epochs}")
-        print(f"  Batch size: {self.train_config.batch_size}")
-        print(f"  Gradient accumulation: {self.train_config.gradient_accumulation_steps}")
-        print(f"  Effective batch size: {self.train_config.batch_size * self.train_config.gradient_accumulation_steps}")
-        print(f"  Learning rate: {self.train_config.learning_rate}")
-        print(f"  Steps per epoch: ~{len(self.train_loader) // self.train_config.gradient_accumulation_steps}")
-        print()
-        
-        training_start = time.time()
-        
-        for epoch in range(self.train_config.num_epochs):
-            print(f"\n{'='*60}")
-            print(f"EPOCH {epoch + 1}/{self.train_config.num_epochs}")
-            print(f"{'='*60}")
-            
-            epoch_stats = self.train_epoch(epoch)
-            val_stats   = self.eval_epoch()
+            if step % self.cfg.log_every_n_steps == 0:
+                avg = window_loss / window_micro
+                lr = self.scheduler.get_last_lr()[0]
+                tps = tokens_seen / max(time.time() - t0, 1e-9)
+                self.training_log.append({"step": step, "epoch": epoch, "loss": avg,
+                                          "perplexity": math.exp(min(avg, 20)), "lr": lr,
+                                          "grad_norm": grad_norm, "tokens_per_sec": tps})
+                print(f"  Step {step:5d}/{self.total_steps} | Loss {avg:.4f} | "
+                      f"PPL {math.exp(min(avg, 20)):8.2f} | LR {lr:.2e} | "
+                      f"|g| {grad_norm:.2f} | {tps:,.0f} tok/s")
+                window_loss, window_micro = 0.0, 0
 
-            print(f"\nEpoch {epoch + 1} complete:")
-            print(f"  Train loss:  {epoch_stats['loss']:.4f}  PPL: {epoch_stats['perplexity']:.2f}")
-            print(f"  Val   loss:  {val_stats['val_loss']:.4f}  PPL: {val_stats['val_perplexity']:.2f}")
-            print(f"  Time: {epoch_stats['time']:.1f}s")
+            if self.cfg.eval_every_n_steps and step % self.cfg.eval_every_n_steps == 0:
+                self._maybe_save_best(self.evaluate())
+                self.model.train()
 
-            # Save best model (based on val loss)
-            if val_stats['val_loss'] < self.best_loss:
-                self.best_loss = val_stats['val_loss']
-                self.save_checkpoint("best")
-                print(f"  New best model saved (val loss {self.best_loss:.4f})")
-            
-            # Max steps check
-            if self.train_config.max_steps and self.global_step >= self.train_config.max_steps:
-                print("\nMax steps reached. Stopping training.")
+            if self.cfg.sample_every_n_steps and step % self.cfg.sample_every_n_steps == 0:
+                print(f"\n  [Sample @ step {step}] {generate_sample(self.model, self.tokenizer, self.cfg.sample_prompt)}\n")
+                self.model.train()
+
+            if self.cfg.save_every_n_steps and step % self.cfg.save_every_n_steps == 0:
+                self.save_training_state("last", epoch)
+
+            if self._done():
                 break
-        
-        total_time = time.time() - training_start
-        print(f"\n{'='*60}")
-        print("TRAINING COMPLETE")
-        print(f"{'='*60}")
-        print(f"Total time: {total_time/60:.1f} minutes")
-        print(f"Final loss: {epoch_stats['loss']:.4f}")
-        print(f"Best loss: {self.best_loss:.4f}")
-        
-        # Save final model
-        self.save_checkpoint("final")
-        self.save_training_log()
-    
-    def save_checkpoint(self, name: str):
-        """Save model checkpoint."""
-        path = Path(self.train_config.checkpoint_dir) / f"{name}.pt"
-        
-        checkpoint = {
-            "model": self.model.state_dict(),
-            "config": self.model.config,
-            "optimizer": self.optimizer.state_dict(),
-            "scheduler": self.scheduler.state_dict(),
-            "global_step": self.global_step,
-            "best_loss": self.best_loss,
-            "train_config": asdict(self.train_config),
-        }
-        
-        torch.save(checkpoint, path)
-        print(f"  Checkpoint saved: {path}")
-    
-    def load_checkpoint(self, path: str):
-        """Load model checkpoint."""
-        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
 
-        self.model.load_state_dict(checkpoint["model"])
-        self.optimizer.load_state_dict(checkpoint["optimizer"])
-        self.scheduler.load_state_dict(checkpoint["scheduler"])
-        self.global_step = checkpoint["global_step"]
-        self.best_loss = checkpoint["best_loss"]
-        
-        print(f"Loaded checkpoint from {path}")
-        print(f"  Resuming from step {self.global_step}")
-    
-    def save_training_log(self):
-        """Save training log to JSON."""
-        path = Path(self.train_config.checkpoint_dir) / "training_log.json"
-        with open(path, 'w') as f:
+        avg = epoch_loss / max(epoch_micro, 1)
+        return {"epoch": epoch, "loss": avg, "perplexity": math.exp(min(avg, 20)), "time": time.time() - t0}
+
+    @torch.no_grad()
+    def evaluate(self) -> Dict[str, float]:
+        if self._last_eval_step == self.global_step:
+            return self._last_eval
+        self.model.eval()
+        total, n = 0.0, 0
+        for x, y in self.val_loader:
+            x, y = x.to(self.device), y.to(self.device)
+            with self.amp:
+                _, loss = self.model(x, targets=y)
+            total += loss.item() * x.size(0)
+            n += x.size(0)
+        if n == 0:
+            return {"val_loss": float("nan"), "val_perplexity": float("nan")}
+        avg = total / n
+        print(f"  [Eval @ step {self.global_step}] val loss {avg:.4f} | val PPL {math.exp(min(avg, 20)):.2f}")
+        self._last_eval = {"val_loss": avg, "val_perplexity": math.exp(min(avg, 20))}
+        self._last_eval_step = self.global_step
+        return self._last_eval
+
+    def _maybe_save_best(self, stats: Dict[str, float]) -> None:
+        v = stats["val_loss"]
+        if not math.isnan(v) and v < self.best_val_loss:
+            self.best_val_loss = v
+            save_checkpoint(self.ckpt_dir / "best.pt", self.model,
+                            global_step=self.global_step, val_loss=v)
+            print(f"  New best model saved (val loss {v:.4f})")
+
+    def train(self) -> None:
+        print("\n" + "=" * 60 + "\nTRAINING\n" + "=" * 60)
+        print(f"  Parameters:      {self.model.num_parameters():,}")
+        print(f"  Epochs:          {self.cfg.num_epochs} (starting at {self.start_epoch + 1})")
+        print(f"  Effective batch: {self.data_config.batch_size} x {self.cfg.gradient_accumulation_steps}"
+              f" = {self.data_config.batch_size * self.cfg.gradient_accumulation_steps} sequences")
+        print(f"  Optimizer steps: {self.total_steps} ({self.steps_per_epoch}/epoch)")
+
+        start = time.time()
+        epoch_stats = None
+        for epoch in range(self.start_epoch, self.cfg.num_epochs):
+            if self._done():
+                break
+            print(f"\n{'=' * 60}\nEPOCH {epoch + 1}/{self.cfg.num_epochs}\n{'=' * 60}")
+            epoch_stats = self.train_epoch(epoch)
+            val = self.evaluate()
+            print(f"\nEpoch {epoch + 1}: train loss {epoch_stats['loss']:.4f} | "
+                  f"val loss {val['val_loss']:.4f} | {epoch_stats['time']:.1f}s")
+            self._maybe_save_best(val)
+            self.save_training_state("last", epoch + 1)
+
+        print(f"\n{'=' * 60}\nTRAINING COMPLETE in {(time.time() - start) / 60:.1f} min")
+        print(f"Best val loss: {self.best_val_loss:.4f}\n{'=' * 60}")
+        save_checkpoint(self.ckpt_dir / "final.pt", self.model, global_step=self.global_step)
+        self.save_training_log()
+
+    # ------------------------------------------------------------ persistence
+    def save_training_state(self, name: str, next_epoch: int) -> None:
+        save_checkpoint(
+            self.ckpt_dir / f"{name}.pt", self.model,
+            optimizer=self.optimizer.state_dict(),
+            scheduler=self.scheduler.state_dict(),
+            global_step=self.global_step,
+            epoch=next_epoch,
+            best_val_loss=self.best_val_loss,
+            train_config=asdict(self.cfg),
+        )
+
+    def load_training_state(self, path: str) -> None:
+        ckpt = torch.load(path, map_location=self.device, weights_only=True)
+        self.model.load_state_dict(ckpt["model"])
+        if "optimizer" in ckpt:
+            self.optimizer.load_state_dict(ckpt["optimizer"])
+        if "scheduler" in ckpt:
+            self.scheduler.load_state_dict(ckpt["scheduler"])
+        self.global_step = ckpt.get("global_step", 0)
+        self.start_epoch = ckpt.get("epoch", 0)
+        self.best_val_loss = ckpt.get("best_val_loss", float("inf"))
+        print(f"Resumed from {path}: step {self.global_step}, epoch {self.start_epoch}")
+
+    def save_training_log(self) -> None:
+        path = self.ckpt_dir / "training_log.json"
+        with open(path, "w") as f:
             json.dump(self.training_log, f, indent=2)
         print(f"Training log saved: {path}")
 
 
-def generate_sample(model: FinanceGPT, tokenizer: BPETokenizer, prompt: str):
-    """Generate sample text from a prompt."""
-    model.eval()
-    
-    # Encode prompt
-    input_ids = tokenizer.encode(prompt)
-    input_ids = [tokenizer.vocab.get("<BOS>", 2)] + input_ids
-    input_tensor = torch.tensor([input_ids], dtype=torch.long)
-    
-    # Generate
-    with torch.no_grad():
-        output_ids = model.generate(
-            input_tensor,
-            max_new_tokens=50,
-            temperature=0.8,
-            top_k=40,
-        )
-    
-    # Decode
-    generated_text = tokenizer.decode(output_ids[0].tolist())
-    return generated_text
+def generate_sample(model: FinanceGPT, tokenizer: BPETokenizer, prompt: str, max_new_tokens: int = 40) -> str:
+    device = next(model.parameters()).device
+    ids = torch.tensor([tokenizer.encode(prompt, add_bos=True)], device=device)
+    out = model.generate(ids, max_new_tokens=max_new_tokens, temperature=0.8, top_k=40,
+                         eos_id=tokenizer.eos_id)
+    return tokenizer.decode(out[0].tolist())
 
 
-def main():
-    """Main training script."""
-    print("=" * 60)
-    print("FINANCEGPT TRAINING")
-    print("=" * 60)
-    
-    # Create configs
-    model_config = FinanceGPTConfig(
-        vocab_size=8000,
-        embed_dim=256,
-        num_heads=8,
-        num_layers=6,
-        max_seq_len=512,
-        ffn_dim=1024,
-        dropout=0.1,
-    )
-    
-    train_config = TrainingConfig(
-        num_epochs=5,          # Reduced for faster demo
-        batch_size=8,
-        gradient_accumulation_steps=4,
-        learning_rate=3e-4,
-        warmup_steps=50,
-        log_every_n_steps=5,
-        save_every_n_steps=100,
-        checkpoint_dir="./checkpoints",
-    )
-    
+def load_or_train_tokenizer(path: Path, vocab_size: int, data_config: FinanceDataConfig,
+                            normalize_numbers: bool = True) -> BPETokenizer:
+    if path.exists():
+        return BPETokenizer.from_file(str(path))
+    print("No tokenizer found - training one on the same corpus as the model...")
+    tokenizer = BPETokenizer(vocab_size=vocab_size, normalize_numbers=normalize_numbers)
+    tokenizer.train(collect_texts(data_config))
+    tokenizer.save(str(path))
+    return tokenizer
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Pre-train FinanceGPT")
+    p.add_argument("--preset", choices=PRESETS, default="default")
+    p.add_argument("--epochs", type=int, default=5)
+    p.add_argument("--max-steps", type=int, default=None)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=4)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--warmup-steps", type=int, default=50)
+    p.add_argument("--seq-length", type=int, default=256)
+    p.add_argument("--vocab-size", type=int, default=8000)
+    p.add_argument("--dropout", type=float, default=0.1)
+    p.add_argument("--checkpoint-dir", default="./checkpoints")
+    p.add_argument("--data-dir", default="./data")
+    p.add_argument("--device", default="auto")
+    p.add_argument("--resume", action="store_true", help="continue from <checkpoint-dir>/last.pt")
+    p.add_argument("--offline", action="store_true", help="never hit the network; use cached data")
+    p.add_argument("--no-sec", action="store_true")
+    p.add_argument("--no-gutenberg", action="store_true")
+    # Data
+    p.add_argument("--tickers", default=None,
+                   help="comma-separated tickers (default: ~50 large S&P 500 companies)")
+    p.add_argument("--forms", default="10-K,10-Q", help="SEC form types, comma-separated")
+    p.add_argument("--filings-per-form", type=int, default=4)
+    p.add_argument("--no-dedup", action="store_true", help="keep repeated boilerplate paragraphs")
+    p.add_argument("--phrasebank-agreement", default="AllAgree",
+                   choices=["AllAgree", "75Agree", "66Agree", "50Agree"])
+    p.add_argument("--no-normalize-numbers", action="store_true",
+                   help="new tokenizers keep raw digits instead of <NUM>/<PCT>/<USD>")
+    # Architecture
+    p.add_argument("--pos-encoding", choices=["rope", "learned"], default="rope")
+    p.add_argument("--norm", choices=["rmsnorm", "layernorm"], default="rmsnorm")
+    p.add_argument("--ffn", choices=["swiglu", "gelu"], default="swiglu")
+    p.add_argument("--no-tie", action="store_true", help="separate LM head and token embedding")
+    p.add_argument("--legacy-arch", action="store_true",
+                   help="original GPT-2 style: learned positions, LayerNorm, GELU, untied")
+    p.add_argument("--log-every", type=int, default=10)
+    p.add_argument("--eval-every", type=int, default=200)
+    p.add_argument("--seed", type=int, default=1337)
+    return p.parse_args(argv)
+
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    torch.manual_seed(args.seed)
+
+    ckpt_dir = Path(args.checkpoint_dir)
     data_config = FinanceDataConfig(
-        seq_length=256,        # Shorter sequences for CPU
-        batch_size=8,
-        use_sec_filings=True,
-        use_phrasebank=True,
-        use_synthetic=True,
+        data_dir=args.data_dir,
+        raw_dir=str(Path(args.data_dir) / "raw"),
+        processed_dir=str(Path(args.data_dir) / "processed"),
+        seq_length=args.seq_length,
+        batch_size=args.batch_size,
+        use_sec_filings=not args.no_sec,
+        use_gutenberg=not args.no_gutenberg,
+        sec_tickers=[t.strip().upper() for t in args.tickers.split(",")] if args.tickers else None,
+        sec_forms=tuple(f.strip().upper() for f in args.forms.split(",") if f.strip()),
+        sec_filings_per_form=args.filings_per_form,
+        dedup_paragraphs=not args.no_dedup,
+        phrasebank_agreement=args.phrasebank_agreement,
+        offline=args.offline,
+        seed=args.seed,
     )
-    
-    # Create model
-    print("\n" + "=" * 60)
-    print("INITIALIZING MODEL")
-    print("=" * 60)
-    model = FinanceGPT(model_config)
-    
-    # Create tokenizer (or load if exists)
-    print("\n" + "=" * 60)
-    print("PREPARING TOKENIZER")
-    print("=" * 60)
-    
-    tokenizer_path = "./checkpoints/tokenizer.json"
-    if os.path.exists(tokenizer_path):
-        tokenizer = BPETokenizer()
-        tokenizer.load(tokenizer_path)
+    train_config = TrainingConfig(
+        num_epochs=args.epochs,
+        max_steps=args.max_steps,
+        gradient_accumulation_steps=args.grad_accum,
+        learning_rate=args.lr,
+        warmup_steps=args.warmup_steps,
+        checkpoint_dir=str(ckpt_dir),
+        log_every_n_steps=args.log_every,
+        eval_every_n_steps=args.eval_every,
+        sample_every_n_steps=args.eval_every,
+        device=args.device,
+        seed=args.seed,
+    )
+
+    tokenizer = load_or_train_tokenizer(ckpt_dir / "tokenizer.json", args.vocab_size, data_config,
+                                        normalize_numbers=not args.no_normalize_numbers)
+
+    if args.legacy_arch:
+        arch = dict(pos_encoding="learned", norm="layernorm", ffn_type="gelu", tie_weights=False)
     else:
-        # Train tokenizer on sample data
-        from data.dataset import SECEdgarDownloader, SyntheticFinanceGenerator
-        
-        sec = SECEdgarDownloader("./data/raw")
-        gen = SyntheticFinanceGenerator()
-        
-        training_texts = sec.get_sample_filings() + gen.generate_batch(1000)
-        
-        tokenizer = BPETokenizer(vocab_size=model_config.vocab_size)
-        tokenizer.train(training_texts)
-        tokenizer.save(tokenizer_path)
-    
-    # Create trainer
+        arch = dict(pos_encoding=args.pos_encoding, norm=args.norm, ffn_type=args.ffn,
+                    tie_weights=not args.no_tie)
+    preset = PRESETS[args.preset]
+    model_config = FinanceGPTConfig(
+        vocab_size=len(tokenizer),
+        max_seq_len=max(512, args.seq_length),
+        dropout=args.dropout,
+        ffn_dim=ffn_hidden(preset["embed_dim"], arch["ffn_type"]),
+        **preset,
+        **arch,
+    )
+    model = FinanceGPT(model_config)
+    print(f"FinanceGPT ({args.preset}): {model.num_parameters():,} parameters")
+
     trainer = Trainer(model, tokenizer, train_config, data_config)
-
-    # Resume from checkpoint if one exists
-    resume_path = Path(train_config.checkpoint_dir) / "best.pt"
-    if resume_path.exists():
-        print(f"\nResuming from {resume_path}")
-        trainer.load_checkpoint(str(resume_path))
-
-    # Train!
+    if args.resume:
+        last = ckpt_dir / "last.pt"
+        if last.exists():
+            trainer.load_training_state(str(last))
+        else:
+            print(f"--resume given but {last} not found; starting fresh")
     trainer.train()
-    
-    # Generate samples
-    print("\n" + "=" * 60)
-    print("GENERATION SAMPLES")
-    print("=" * 60)
-    
-    prompts = [
-        "The company reported",
-        "Revenue increased",
-        "Analysts expect",
-    ]
-    
-    for prompt in prompts:
-        print(f"\nPrompt: '{prompt}'")
-        generated = generate_sample(model, tokenizer, prompt)
-        print(f"Generated: {generated}")
+
+    print("\n" + "=" * 60 + "\nGENERATION SAMPLES\n" + "=" * 60)
+    for prompt in ["The company reported", "Revenue increased", "Analysts expect"]:
+        print(f"\n> {prompt}\n{generate_sample(model, tokenizer, prompt)}")
 
 
 if __name__ == "__main__":

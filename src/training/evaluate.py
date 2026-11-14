@@ -1,29 +1,35 @@
 """
-FinanceGPT Evaluation Metrics
+FinanceGPT evaluation.
 
-Measures:
-1. Perplexity  — on held-out financial text (lower = better)
-2. Sentiment accuracy — classify positive/negative/neutral
-3. Keyword recall — does generation include expected finance terms
+1. Perplexity on held-out financial sentences (lower is better)
+2. Sentiment accuracy: for "Sentiment: {text} ->", which label (positive /
+   negative / neutral) does the model assign the highest log-probability?
+   This is deterministic and doesn't depend on sampling luck.
+3. Finance keyword recall in sampled generations
 
-Run:
     python src/training/evaluate.py
     python src/training/evaluate.py --checkpoint checkpoints/finetuned_best.pt
 """
 
-import sys
-import math
 import argparse
 import json
+import math
 import re
+import sys
 from pathlib import Path
+from typing import Dict, List
+
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from model.transformer import FinanceGPT, FinanceGPTConfig
-from tokenizer.bpe import BPETokenizer
+from src.data.dataset import FinancialPhraseBank, sentiment_text  # noqa: E402
+from src.inference import DEFAULT_CHECKPOINT, DEFAULT_TOKENIZER, generate_text, load  # noqa: E402
+from src.model.transformer import FinanceGPT  # noqa: E402
+from src.tokenizer.bpe import BPETokenizer  # noqa: E402
+
+LABELS = ["positive", "negative", "neutral"]
 
 
 # ── Test data ─────────────────────────────────────────────────────────────────
@@ -56,174 +62,126 @@ FINANCE_KEYWORDS = [
 ]
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+# ── Metrics ───────────────────────────────────────────────────────────────────
 
-def load_model(checkpoint_path: str, tokenizer: BPETokenizer):
-    FinanceGPTConfig_compat = type('FinanceGPTConfig', (), {})
-    cp = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    config = cp.get('config', FinanceGPTConfig())
-    model = FinanceGPT(config)
-    model.load_state_dict(cp['model'])
-    model.eval()
-    return model
-
-
-def compute_perplexity(model: FinanceGPT, tokenizer: BPETokenizer, texts: list) -> float:
-    """Compute average perplexity over a list of texts."""
-    total_loss = 0.0
-    total_tokens = 0
-
-    with torch.no_grad():
-        for text in texts:
-            ids = tokenizer.encode(text)
-            if len(ids) < 2:
-                continue
-            tensor = torch.tensor([ids])
-            logits = model(tensor)
-            # Loss on all but last position
-            loss = F.cross_entropy(
-                logits[:, :-1].contiguous().view(-1, logits.size(-1)),
-                tensor[:, 1:].contiguous().view(-1),
-                reduction='sum'
-            )
-            total_loss += loss.item()
-            total_tokens += tensor.size(1) - 1
-
-    avg_loss = total_loss / max(total_tokens, 1)
-    return math.exp(min(avg_loss, 20))
+@torch.no_grad()
+def compute_perplexity(model: FinanceGPT, tokenizer: BPETokenizer, texts: List[str]) -> float:
+    """Token-weighted perplexity over texts (each prefixed with <BOS>)."""
+    total_nll, total_tokens = 0.0, 0
+    device = next(model.parameters()).device
+    for text in texts:
+        ids = tokenizer.encode(text, add_bos=True)[: model.config.max_seq_len]
+        if len(ids) < 2:
+            continue
+        x = torch.tensor([ids], device=device)
+        logits, _ = model(x)
+        total_nll += F.cross_entropy(logits[0, :-1], x[0, 1:], reduction="sum").item()
+        total_tokens += len(ids) - 1
+    return math.exp(min(total_nll / max(total_tokens, 1), 20))
 
 
-def generate_text(model: FinanceGPT, tokenizer: BPETokenizer, prompt: str,
-                  max_tokens: int = 40, temperature: float = 0.3, top_k: int = 10) -> str:
-    ids = [tokenizer.vocab.get("<BOS>", 2)] + tokenizer.encode(prompt)
-    tensor = torch.tensor([ids])
-    with torch.no_grad():
-        out = model.generate(tensor, max_new_tokens=max_tokens, temperature=temperature, top_k=top_k)
-    return tokenizer.decode(out[0].tolist())
+@torch.no_grad()
+def sequence_logprob(model: FinanceGPT, prefix: List[int], continuation: List[int]) -> float:
+    """Sum of log P(continuation | prefix)."""
+    device = next(model.parameters()).device
+    ids = (prefix + continuation)[-model.config.max_seq_len:]
+    n = len(continuation)
+    x = torch.tensor([ids], device=device)
+    logits, _ = model(x)
+    logp = F.log_softmax(logits[0, :-1].float(), dim=-1)
+    targets = x[0, 1:]
+    return logp[-n:].gather(1, targets[-n:].unsqueeze(1)).sum().item()
 
 
-def eval_sentiment(model: FinanceGPT, tokenizer: BPETokenizer) -> dict:
-    """
-    Prompt model with 'Sentiment: {text} ->' and check if output
-    contains the expected sentiment word.
-    """
-    correct = 0
-    results = []
+def sentiment_test_set(raw_dir: str = "./data/raw", offline: bool = True,
+                       agreement: str = "AllAgree") -> List:
+    """Held-out PhraseBank test split if it has been downloaded, else the built-in tests."""
+    pb = FinancialPhraseBank(raw_dir, agreement=agreement, offline=offline)
+    _, test = pb.split()
+    if test:
+        return [(d["text"], d["sentiment"]) for d in test]
+    return SENTIMENT_TESTS
 
-    for text, expected in SENTIMENT_TESTS:
-        prompt = f"Sentiment: {text} ->"
-        output = generate_text(model, tokenizer, prompt, max_tokens=10, temperature=0.1, top_k=5)
-        output_lower = output.lower()
-        predicted = "unknown"
-        for label in ["positive", "negative", "neutral"]:
-            if label in output_lower:
-                predicted = label
-                break
+
+def eval_sentiment(model: FinanceGPT, tokenizer: BPETokenizer, tests: List = None,
+                   max_examples: int = 500) -> Dict:
+    tests = (tests or SENTIMENT_TESTS)[:max_examples]
+    correct, details = 0, []
+    for text, expected in tests:
+        # Build the prompt from the same template used in training data
+        prompt = sentiment_text(text, "").rstrip()
+        prefix = tokenizer.encode(prompt, add_bos=True)
+        scores = {lab: sequence_logprob(model, prefix, tokenizer.encode(" " + lab)) for lab in LABELS}
+        predicted = max(scores, key=scores.get)
         hit = predicted == expected
-        if hit:
-            correct += 1
-        results.append({"text": text, "expected": expected, "predicted": predicted, "correct": hit})
+        correct += hit
+        details.append({"text": text, "expected": expected, "predicted": predicted, "correct": hit,
+                        "scores": {k: round(v, 3) for k, v in scores.items()}})
+    return {"accuracy": correct / len(tests), "correct": correct, "total": len(tests),
+            "details": details}
 
-    accuracy = correct / len(SENTIMENT_TESTS)
-    return {"accuracy": accuracy, "correct": correct, "total": len(SENTIMENT_TESTS), "details": results}
 
-
-def eval_keyword_recall(model: FinanceGPT, tokenizer: BPETokenizer) -> dict:
-    """Generate text from financial prompts and measure finance keyword density."""
-    prompts = [
-        "The company reported",
-        "Revenue increased",
-        "Management expects",
-        "Operating income",
-    ]
-    total_words = 0
-    keyword_hits = 0
-    unique_keywords_seen = set()
-
-    for prompt in prompts:
-        output = generate_text(model, tokenizer, prompt, max_tokens=50, temperature=0.5, top_k=20)
-        words = output.lower().split()
-        total_words += len(words)
-        for w in words:
-            w_clean = re.sub(r'[^a-z]', '', w)
-            if w_clean in FINANCE_KEYWORDS:
-                keyword_hits += 1
-                unique_keywords_seen.add(w_clean)
-
-    density = keyword_hits / max(total_words, 1)
-    coverage = len(unique_keywords_seen) / len(FINANCE_KEYWORDS)
-    return {
-        "keyword_density": round(density, 4),
-        "keyword_coverage": round(coverage, 4),
-        "unique_keywords": sorted(unique_keywords_seen),
-        "total_words_generated": total_words,
-    }
+def eval_keyword_recall(model: FinanceGPT, tokenizer: BPETokenizer, seed: int = 0) -> Dict:
+    prompts = ["The company reported", "Revenue increased", "Management expects", "Operating income"]
+    total_words, hits, seen = 0, 0, set()
+    for i, prompt in enumerate(prompts):
+        out = generate_text(model, tokenizer, prompt, max_new_tokens=50, temperature=0.5,
+                            top_k=20, include_prompt=False, seed=seed + i)
+        for w in out.lower().split():
+            w = re.sub(r"[^a-z]", "", w)
+            total_words += 1
+            if w in FINANCE_KEYWORDS:
+                hits += 1
+                seen.add(w)
+    return {"keyword_density": round(hits / max(total_words, 1), 4),
+            "keyword_coverage": round(len(seen) / len(FINANCE_KEYWORDS), 4),
+            "unique_keywords": sorted(seen), "total_words_generated": total_words}
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--checkpoint", default="checkpoints/best.pt")
-    parser.add_argument("--tokenizer", default="checkpoints/tokenizer.json")
-    args = parser.parse_args()
+def main(argv=None) -> Dict:
+    parser = argparse.ArgumentParser(description="Evaluate a FinanceGPT checkpoint")
+    parser.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--tokenizer", default=DEFAULT_TOKENIZER)
+    parser.add_argument("--output", default=None, help="results JSON (default: next to checkpoint)")
+    parser.add_argument("--data-dir", default="./data", help="where the PhraseBank test split is cached")
+    parser.add_argument("--max-sentiment", type=int, default=500)
+    args = parser.parse_args(argv)
 
-    print("=" * 55)
-    print("FINANCEGPT EVALUATION")
-    print("=" * 55)
+    print("=" * 55 + "\nFINANCEGPT EVALUATION\n" + "=" * 55)
     print(f"Checkpoint : {args.checkpoint}")
-
-    tokenizer = BPETokenizer()
-    tokenizer.load(args.tokenizer)
-
-    model = load_model(args.checkpoint, tokenizer)
-    params = sum(p.numel() for p in model.parameters())
+    model, tokenizer = load(args.checkpoint, args.tokenizer)
+    params = model.num_parameters()
     print(f"Parameters : {params:,}\n")
 
-    # 1. Perplexity
-    print("1. PERPLEXITY")
     ppl = compute_perplexity(model, tokenizer, PERPLEXITY_TEXTS)
-    print(f"   Avg perplexity: {ppl:.2f}  (lower is better)")
+    print(f"1. PERPLEXITY\n   {ppl:.2f}  (lower is better)\n")
+
+    tests = sentiment_test_set(str(Path(args.data_dir) / "raw"))
+    source = "PhraseBank held-out split" if tests is not SENTIMENT_TESTS else "built-in examples"
+    sent = eval_sentiment(model, tokenizer, tests, max_examples=args.max_sentiment)
+    print(f"2. SENTIMENT (label likelihood, {source})\n   Accuracy: {sent['correct']}/{sent['total']} "
+          f"({sent['accuracy'] * 100:.0f}%)  [chance = 33%]")
+    for r in sent["details"][:10]:
+        mark = "✓" if r["correct"] else "✗"
+        print(f"   {mark} [{r['expected']:8s} -> {r['predicted']:8s}] {r['text'][:50]}")
     print()
 
-    # 2. Sentiment accuracy
-    print("2. SENTIMENT CLASSIFICATION")
-    sent = eval_sentiment(model, tokenizer)
-    print(f"   Accuracy: {sent['correct']}/{sent['total']} ({sent['accuracy']*100:.0f}%)")
-    for r in sent['details']:
-        mark = "✓" if r['correct'] else "✗"
-        print(f"   {mark} [{r['expected']:8s}] {r['text'][:55]}")
-    print()
-
-    # 3. Keyword recall
-    print("3. FINANCE KEYWORD RECALL")
     kw = eval_keyword_recall(model, tokenizer)
-    print(f"   Keyword density  : {kw['keyword_density']*100:.1f}% of generated words")
-    print(f"   Keyword coverage : {kw['keyword_coverage']*100:.0f}% of vocab ({len(kw['unique_keywords'])}/{len(FINANCE_KEYWORDS)})")
-    print(f"   Seen keywords    : {', '.join(kw['unique_keywords']) or 'none'}")
-    print()
+    print("3. FINANCE KEYWORD RECALL")
+    print(f"   Density  : {kw['keyword_density'] * 100:.1f}% of generated words")
+    print(f"   Coverage : {len(kw['unique_keywords'])}/{len(FINANCE_KEYWORDS)} keywords "
+          f"({', '.join(kw['unique_keywords']) or 'none'})\n")
 
-    # Summary
-    print("=" * 55)
-    print("SUMMARY")
-    print(f"  Perplexity          : {ppl:.2f}")
-    print(f"  Sentiment accuracy  : {sent['accuracy']*100:.0f}%")
-    print(f"  Keyword coverage    : {kw['keyword_coverage']*100:.0f}%")
-    print("=" * 55)
-
-    # Save results
-    results = {
-        "checkpoint": args.checkpoint,
-        "parameters": params,
-        "perplexity": round(ppl, 4),
-        "sentiment_accuracy": round(sent['accuracy'], 4),
-        "keyword_density": kw['keyword_density'],
-        "keyword_coverage": kw['keyword_coverage'],
-    }
-    out_path = Path(args.checkpoint).parent / "eval_results.json"
-    with open(out_path, 'w') as f:
-        json.dump(results, f, indent=2)
-    print(f"\nResults saved to {out_path}")
+    results = {"checkpoint": args.checkpoint, "parameters": params, "perplexity": round(ppl, 4),
+               "sentiment_accuracy": round(sent["accuracy"], 4),
+               "keyword_density": kw["keyword_density"], "keyword_coverage": kw["keyword_coverage"]}
+    out_path = Path(args.output) if args.output else Path(args.checkpoint).with_name(
+        Path(args.checkpoint).stem + "_eval.json")
+    out_path.write_text(json.dumps(results, indent=2))
+    print(f"Results saved to {out_path}")
+    return results
 
 
 if __name__ == "__main__":

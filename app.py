@@ -1,163 +1,33 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import math
-import json
+"""
+FinanceGPT web UI.
+
+    python app.py                                  # http://localhost:5000
+    python app.py --checkpoint checkpoints/finetuned_best.pt --port 8000
+
+Two modes: free-form generation, and "Ask a filing" (retrieval over the
+latest 10-K/10-Q of a ticker; see src/rag.py).
+"""
+
+import argparse
 import re
-from dataclasses import dataclass
-from typing import List
-from flask import Flask, request, jsonify, render_template_string
+import threading
+
+import torch
+from flask import Flask, jsonify, render_template_string, request
+
+from src.inference import DEFAULT_CHECKPOINT, DEFAULT_TOKENIZER, generate_text, load
+from src.rag import FilingIndex, answer
 
 app = Flask(__name__)
+_model = None
+_tokenizer = None
+_lock = threading.Lock()  # one generation at a time keeps CPU usage predictable
+_indexes: dict = {}       # (ticker, form) -> FilingIndex, built on first question
+_settings = {"data_dir": "./data/raw", "offline": False}
 
 
-# ============ TOKENIZER ============
-class BPETokenizer:
-    def __init__(self):
-        self.vocab = {}
-        self.inverse_vocab = {}
-        self.merges = []
-        self.pattern = re.compile(r"""'s|'t|'re|'ve|'m|'ll|'d| ?\w+| ?\d+| ?[^\s\w]+|\s+(?!\S)|\s+""")
-
-    def load(self, path: str):
-        with open(path, 'r') as f:
-            data = json.load(f)
-        self.vocab = data["vocab"]
-        self.merges = [tuple(m) for m in data["merges"]]
-        self.inverse_vocab = {int(v): k for k, v in self.vocab.items()}
-
-    def encode(self, text: str) -> List[int]:
-        tokens = []
-        words = self.pattern.findall(text.lower())
-        for word in words:
-            word_tokens = list(word)
-            for merge in self.merges:
-                i = 0
-                while i < len(word_tokens) - 1:
-                    if (word_tokens[i], word_tokens[i + 1]) == merge:
-                        word_tokens = word_tokens[:i] + [word_tokens[i] + word_tokens[i + 1]] + word_tokens[i + 2:]
-                    else:
-                        i += 1
-            for token in word_tokens:
-                tokens.append(int(self.vocab.get(token, self.vocab.get("<UNK>", 1))))
-        return tokens
-
-    def decode(self, token_ids: List[int]) -> str:
-        special = {0, 1, 2, 3, 4, 5, 6, 7}
-        return "".join(self.inverse_vocab.get(int(id), "") for id in token_ids if int(id) not in special)
-
-
-# ============ MODEL ============
-@dataclass
-class Config:
-    vocab_size: int = 8000
-    embed_dim: int = 384
-    num_heads: int = 6
-    num_layers: int = 6
-    max_seq_len: int = 512
-    ffn_dim: int = 1536
-    dropout: float = 0.1
-
-
-class CausalSelfAttention(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.num_heads = config.num_heads
-        self.head_dim = config.embed_dim // config.num_heads
-        self.scale = math.sqrt(self.head_dim)
-        self.qkv = nn.Linear(config.embed_dim, 3 * config.embed_dim)
-        self.out_proj = nn.Linear(config.embed_dim, config.embed_dim)
-        self.dropout = nn.Dropout(config.dropout)
-        mask = torch.triu(torch.ones(config.max_seq_len, config.max_seq_len), diagonal=1)
-        self.register_buffer('mask', mask.masked_fill(mask == 1, float('-inf')))
-
-    def forward(self, x):
-        B, T, C = x.shape
-        qkv = self.qkv(x).reshape(B, T, 3, self.num_heads, self.head_dim)
-        q, k, v = qkv.permute(2, 0, 3, 1, 4)
-        attn = (q @ k.transpose(-2, -1)) / self.scale
-        attn = attn + self.mask[:T, :T]
-        attn = F.softmax(attn, dim=-1)
-        attn = self.dropout(attn)
-        out = (attn @ v).transpose(1, 2).reshape(B, T, C)
-        return self.out_proj(out)
-
-
-class TransformerBlock(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.ln1 = nn.LayerNorm(config.embed_dim)
-        self.attn = CausalSelfAttention(config)
-        self.ln2 = nn.LayerNorm(config.embed_dim)
-        self.ffn = nn.Sequential(
-            nn.Linear(config.embed_dim, config.ffn_dim),
-            nn.GELU(),
-            nn.Linear(config.ffn_dim, config.embed_dim),
-            nn.Dropout(config.dropout),
-        )
-
-    def forward(self, x):
-        x = x + self.attn(self.ln1(x))
-        x = x + self.ffn(self.ln2(x))
-        return x
-
-
-class FinanceGPT(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.token_emb = nn.Embedding(config.vocab_size, config.embed_dim)
-        self.pos_emb = nn.Embedding(config.max_seq_len, config.embed_dim)
-        self.dropout = nn.Dropout(config.dropout)
-        self.blocks = nn.ModuleList([TransformerBlock(config) for _ in range(config.num_layers)])
-        self.ln_f = nn.LayerNorm(config.embed_dim)
-        self.lm_head = nn.Linear(config.embed_dim, config.vocab_size, bias=False)
-
-    def forward(self, input_ids):
-        B, T = input_ids.shape
-        pos = torch.arange(0, T, device=input_ids.device).unsqueeze(0)
-        x = self.dropout(self.token_emb(input_ids) + self.pos_emb(pos))
-        for block in self.blocks:
-            x = block(x)
-        return self.lm_head(self.ln_f(x))
-
-    @torch.no_grad()
-    def generate(self, input_ids, max_new_tokens=80, temperature=0.7, top_k=20):
-        self.eval()
-        for _ in range(max_new_tokens):
-            input_crop = input_ids[:, -self.config.max_seq_len:]
-            logits = self(input_crop)[:, -1, :] / temperature
-            if top_k > 0:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = float('-inf')
-            probs = F.softmax(logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
-            input_ids = torch.cat([input_ids, next_token], dim=1)
-            if next_token.item() == 3:
-                break
-        return input_ids
-
-
-# ============ LOAD MODEL ============
-print("Loading FinanceGPT...")
-FinanceGPTConfig = Config
-
-tokenizer = BPETokenizer()
-tokenizer.load("checkpoints/tokenizer.json")
-
-config = Config()
-model = FinanceGPT(config)
-checkpoint = torch.load("checkpoints/best.pt", map_location="cpu", weights_only=False)
-model.load_state_dict(checkpoint['model'])
-model.eval()
-print(f"Model ready: {sum(p.numel() for p in model.parameters()):,} parameters")
-
-
-def run_generate(prompt: str, max_tokens: int = 80, temperature: float = 0.7, top_k: int = 20) -> str:
-    input_ids = [2] + tokenizer.encode(prompt)
-    input_tensor = torch.tensor([input_ids])
-    output = model.generate(input_tensor, max_new_tokens=max_tokens, temperature=temperature, top_k=top_k)
-    return tokenizer.decode(output[0].tolist())
+def _clamp(value, lo, hi, cast):
+    return max(lo, min(hi, cast(value)))
 
 
 # ============ HTML ============
@@ -198,12 +68,31 @@ HTML = """<!DOCTYPE html>
   .ctrl { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #8b949e; }
   .ctrl input[type=range] { width: 100px; accent-color: #58a6ff; }
   .ctrl span { min-width: 28px; }
+  .tabs { margin-left: auto; display: flex; gap: 4px; }
+  .tabs button { background: transparent; color: #8b949e; border: 1px solid #30363d; border-radius: 6px;
+                 padding: 4px 12px; font-size: 13px; cursor: pointer; }
+  .tabs button.active { background: #21262d; color: #e1e4e8; border-color: #58a6ff; }
+  .ask-row { display: none; gap: 8px; margin-bottom: 10px; align-items: center; font-size: 12px; color: #8b949e; }
+  body.ask .ask-row { display: flex; }
+  body.ask .controls { display: none; }
+  .ask-row input, .ask-row select { background: #161b22; border: 1px solid #30363d; border-radius: 6px;
+                 color: #e1e4e8; padding: 6px 8px; font-size: 13px; }
+  .ask-row input { width: 90px; text-transform: uppercase; }
+  .section-title { font-size: 11px; color: #8b949e; margin: 10px 0 4px; font-weight: 600; letter-spacing: .5px; }
+  .section-title:first-child { margin-top: 0; }
+  details { margin-top: 10px; font-size: 12px; color: #8b949e; }
+  details p { margin: 6px 0; padding-left: 8px; border-left: 2px solid #30363d; white-space: normal; }
+  @media (max-width: 600px) { header { flex-wrap: wrap; } .tabs { margin-left: 0; } }
 </style>
 </head>
 <body>
 <header>
   <h1>FinanceGPT</h1>
   <span>Local Model</span>
+  <div class="tabs">
+    <button id="tabGen" class="active" onclick="setMode('gen')">Generate</button>
+    <button id="tabAsk" onclick="setMode('ask')">Ask a filing</button>
+  </div>
 </header>
 <div id="chat">
   <div class="msg bot">
@@ -215,6 +104,11 @@ HTML = """<!DOCTYPE html>
   </div>
 </div>
 <footer>
+  <div class="ask-row">
+    Ticker <input id="ticker" value="AAPL" maxlength="8">
+    Form <select id="form"><option>10-K</option><option>10-Q</option></select>
+    <span>Answers quote the filing; sources are shown under each reply.</span>
+  </div>
   <div class="input-row">
     <textarea id="prompt" placeholder="Enter a financial prompt..." rows="1"></textarea>
     <button id="send" onclick="sendMessage()">Generate</button>
@@ -249,10 +143,46 @@ function escHtml(t) {
   return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
+let mode = 'gen';
+function setMode(m) {
+  mode = m;
+  document.body.classList.toggle('ask', m === 'ask');
+  document.getElementById('tabGen').classList.toggle('active', m === 'gen');
+  document.getElementById('tabAsk').classList.toggle('active', m === 'ask');
+  promptEl.placeholder = m === 'ask' ? 'Ask about the filing, e.g. "What are the main risk factors?"'
+                                     : 'Enter a financial prompt...';
+  document.getElementById('send').textContent = m === 'ask' ? 'Ask' : 'Generate';
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function renderAnswer(bubble, data) {
+  bubble.textContent = '';
+  bubble.appendChild(el('div', 'section-title', 'FROM THE FILING · ' + data.title));
+  bubble.appendChild(el('div', '', data.extractive));
+  if (data.generated) {
+    bubble.appendChild(el('div', 'section-title', 'FINANCEGPT (experimental)'));
+    bubble.appendChild(el('div', '', data.generated));
+  }
+  if (data.sources && data.sources.length) {
+    const d = el('details');
+    d.appendChild(el('summary', '', data.sources.length + ' source passages'));
+    data.sources.forEach((s, i) => d.appendChild(
+      el('p', '', '[' + (i + 1) + '] ' + (s.section || '') + '\n' + s.text)));
+    bubble.appendChild(d);
+  }
+}
+
 async function sendMessage() {
   const prompt = promptEl.value.trim();
   if (!prompt) return;
   promptEl.value = '';
+  if (mode === 'ask') return sendQuestion(prompt);
 
   addMsg('user', prompt);
   const typing = addMsg('bot', 'Generating...');
@@ -280,6 +210,31 @@ async function sendMessage() {
   promptEl.focus();
 }
 
+async function sendQuestion(question) {
+  const ticker = document.getElementById('ticker').value.trim().toUpperCase();
+  const form = document.getElementById('form').value;
+  addMsg('user', '[' + ticker + ' ' + form + '] ' + question);
+  const typing = addMsg('bot', 'Reading the filing... (the first question per filing downloads it)');
+  typing.classList.add('typing');
+  document.getElementById('send').disabled = true;
+  try {
+    const res = await fetch('/ask', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ticker, form, question})
+    });
+    const data = await res.json();
+    typing.classList.remove('typing');
+    if (data.error) typing.querySelector('.bubble').textContent = data.error;
+    else renderAnswer(typing.querySelector('.bubble'), data);
+  } catch(e) {
+    typing.querySelector('.bubble').textContent = 'Error: ' + e.message;
+  }
+  chat.scrollTop = chat.scrollHeight;
+  document.getElementById('send').disabled = false;
+  promptEl.focus();
+}
+
 promptEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
 });
@@ -297,22 +252,77 @@ def index():
     return render_template_string(HTML)
 
 
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok", "parameters": _model.num_parameters() if _model else 0})
+
+
 @app.route("/generate", methods=["POST"])
 def generate():
-    data = request.get_json()
-    prompt      = data.get("prompt", "").strip()
-    temperature = float(data.get("temperature", 0.7))
-    top_k       = int(data.get("top_k", 20))
-    max_tokens  = int(data.get("max_tokens", 80))
-
+    data = request.get_json(silent=True) or {}
+    prompt = str(data.get("prompt", "")).strip()
     if not prompt:
         return jsonify({"error": "Empty prompt"}), 400
+    if len(prompt) > 4000:
+        return jsonify({"error": "Prompt too long (max 4000 characters)"}), 400
+    try:
+        temperature = _clamp(data.get("temperature", 0.7), 0.0, 2.0, float)
+        top_k = _clamp(data.get("top_k", 20), 0, 200, int)
+        max_tokens = _clamp(data.get("max_tokens", 80), 1, 400, int)
+    except (TypeError, ValueError):
+        return jsonify({"error": "temperature, top_k and max_tokens must be numbers"}), 400
 
-    output = run_generate(prompt, max_tokens=max_tokens, temperature=temperature, top_k=top_k)
+    with _lock, torch.inference_mode():
+        output = generate_text(_model, _tokenizer, prompt, max_new_tokens=max_tokens,
+                               temperature=temperature, top_k=top_k, top_p=0.95)
     return jsonify({"output": output})
 
 
+@app.route("/ask", methods=["POST"])
+def ask():
+    data = request.get_json(silent=True) or {}
+    ticker = str(data.get("ticker", "")).strip().upper()
+    form = str(data.get("form", "10-K")).strip().upper()
+    question = str(data.get("question", "")).strip()
+    if not ticker or not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", ticker):
+        return jsonify({"error": "Enter a valid ticker, e.g. AAPL"}), 400
+    if form not in ("10-K", "10-Q"):
+        return jsonify({"error": "form must be 10-K or 10-Q"}), 400
+    if not question or len(question) > 500:
+        return jsonify({"error": "Ask a question (max 500 characters)"}), 400
+
+    key = (ticker, form)
+    try:
+        if key not in _indexes:
+            if len(_indexes) >= 20:
+                _indexes.pop(next(iter(_indexes)))
+            _indexes[key] = FilingIndex.from_ticker(ticker, form, _settings["data_dir"],
+                                                    _settings["offline"])
+        with _lock, torch.inference_mode():
+            result = answer(_indexes[key], question, _model, _tokenizer)
+    except (ValueError, LookupError) as e:
+        return jsonify({"error": str(e)}), 404
+    return jsonify(result)
+
+
+def main() -> None:
+    global _model, _tokenizer
+    p = argparse.ArgumentParser(description="FinanceGPT web UI")
+    p.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
+    p.add_argument("--tokenizer", default=DEFAULT_TOKENIZER)
+    p.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to expose on your network")
+    p.add_argument("--port", type=int, default=5000)
+    p.add_argument("--data-dir", default="./data/raw", help="filing cache for 'Ask a filing'")
+    p.add_argument("--offline", action="store_true", help="only answer from cached filings")
+    args = p.parse_args()
+    _settings.update(data_dir=args.data_dir, offline=args.offline)
+
+    print("Loading FinanceGPT...")
+    _model, _tokenizer = load(args.checkpoint, args.tokenizer)
+    print(f"Model ready: {_model.num_parameters():,} parameters")
+    print(f"\nOpen http://localhost:{args.port} in your browser\n")
+    app.run(host=args.host, port=args.port, debug=False, threaded=True)
+
+
 if __name__ == "__main__":
-    print("\nStarting FinanceGPT web UI...")
-    print("Open http://localhost:5000 in your browser\n")
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    main()
